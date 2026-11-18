@@ -31,9 +31,9 @@ function _assert_randn_matches_reference!(rng, x; kwargs...)
     if IS_CPU_BACKEND
         @test xa == ref
     else
-        # randn uses Box-Muller (`log`, `sqrt`, `sincos`), and GPU libm implementations are not
-        # bit-identical to CPU scalar libm. Stream/counter mapping is still deterministic, but the
-        # final Float32 values can differ by a few ULP, so we use a tight absolute tolerance here.
+        # randn's Box-Muller uses explicit `fma` polynomials rather than libm, so results are
+        # typically bit-identical across backends. Backends may still differ in `sqrt` or division
+        # rounding, so we keep a tight absolute tolerance here rather than requiring equality.
         atol = _randn_reference_atol(eltype(xa))
         @test all(isapprox.(xa, ref; rtol=zero(atol), atol))
     end
@@ -43,27 +43,65 @@ end
 
 
 @testset "randn" begin
-    @testset "scalar helpers" begin
-        @test 0.0f0 < AK._uint32_to_open_unit_float32_midpoint(UInt32(0)) < 1.0f0
-        @test 0.0f0 < AK._uint32_to_open_unit_float32_midpoint(typemax(UInt32)) < 1.0f0
+    @testset "fastmath" begin
+        @test 0.0f0 < AK._uint32_to_left_open_unit_float32(UInt32(0)) <= 1.0f0
+        @test 0.0f0 < AK._uint32_to_left_open_unit_float32(typemax(UInt32)) <= 1.0f0
+        @test 0.0 < AK._uint64_to_left_open_unit_float64(UInt64(0)) <= 1.0
+        @test 0.0 < AK._uint64_to_left_open_unit_float64(typemax(UInt64)) <= 1.0
 
-        if IS_CPU_BACKEND
-            @test 0.0 < AK._uint64_to_open_unit_float64_midpoint(UInt64(0)) < 1.0
-            @test 0.0 < AK._uint64_to_open_unit_float64_midpoint(typemax(UInt64)) < 1.0
+        # Edge cases: log never reaches zero or -Inf, angles never land on an axis
+        @test AK._fast_log(Float32, typemax(UInt32)) < 0
+        @test AK._fast_log(Float32, typemin(UInt32)) > -Inf32
+        @test AK._fast_log(Float64, typemax(UInt64)) < 0
+        @test AK._fast_log(Float64, typemin(UInt64)) > -Inf
+        @test AK._fast_sincospi(Float32, typemin(UInt32)) === (Float32(2pi * 2.0^-33), 1.0f0)
+        @test AK._fast_sincospi(Float64, typemin(UInt64)) === (2pi * 2.0^-65, 1.0)
+
+        # Reference Box-Muller radius sqrt(-2 log(x)) in Float64, using log1p near x = 1
+        ref_radius(u::UInt32) = sqrt(-2 * log(fma(Float64(u), 2.0^-32, 2.0^-33)))
+        ref_radius(u::UInt64) = sqrt(-2 * (
+            u < UInt64(2)^63 ?
+            log(fma(Float64(u), 2.0^-64, 2.0^-65)) :
+            log1p(-fma(Float64(~u), 2.0^-64, 2.0^-65))
+        ))
+        fast_radius(::Type{T}, u) where {T} = Base.sqrt_llvm(-2 * AK._fast_log(T, u))
+
+        # Reference sincospi with the same octant mapping as `_fast_sincospi`
+        function ref_sincospi(u::Unsigned)
+            nbits = 8 * sizeof(u)
+            y = fma(Float64(u & ~oftype(u, 0x7)), 2.0^-(nbits + 2), 2.0^-nbits)
+            return AK._sincospi_apply_octant(u % UInt8, sinpi(y), cospi(y))
         end
+        sincospi_err(::Type{T}, u) where {T} = maximum(abs.(AK._fast_sincospi(T, u) .- ref_sincospi(u)))
 
+        # Sample the full UInt32 range, plus both ends densely
+        us32 = vcat(
+            collect(UInt32(0):UInt32(4093):typemax(UInt32)),
+            collect(UInt32(0):UInt32(1 << 16)),
+            collect(typemax(UInt32) - UInt32(1 << 16):typemax(UInt32)),
+        )
+        @test maximum(u -> abs(fast_radius(Float32, u) - ref_radius(u)), us32) < 5e-7
+        @test maximum(u -> sincospi_err(Float32, u), us32) < 2e-7
+
+        # Sample the full UInt64 range, plus both ends and the midpoint densely
+        us64 = vcat(
+            [UInt64(i) << 44 for i in 0:((1 << 20) - 1)],
+            collect(UInt64(0):UInt64(1 << 16)),
+            collect(UInt64(2)^63 - UInt64(1 << 16):UInt64(2)^63 + UInt64(1 << 16)),
+            collect(typemax(UInt64) - UInt64(1 << 16):typemax(UInt64)),
+        )
+        @test maximum(u -> abs(fast_radius(Float64, u) - ref_radius(u)), us64) < 3e-15
+        @test maximum(u -> sincospi_err(Float64, u), us64) < 4e-16
+
+        # Mean of log(x) over uniform x in (0, 1] is -1 (midpoint-sampled over the UInt32 range)
+        mean_log = sum(u -> Float64(AK._fast_log(Float32, u)), UInt32(128):UInt32(256):typemax(UInt32)) / 2^24
+        @test abs(mean_log + 1) < 1e-6
+    end
+
+
+    @testset "scalar helpers" begin
         seed = UInt64(0x123456789abcdef)
         for alg in RANDN_ALGS
-            for counter in (UInt64(0), UInt64(1), UInt64(17), UInt64(1023))
-                u32 = AK.rand_float_open01(seed, alg, counter, Float32)
-                @test 0.0f0 < u32 < 1.0f0
-
-                if IS_CPU_BACKEND
-                    u64 = AK.rand_float_open01(seed, alg, counter, Float64)
-                    @test 0.0 < u64 < 1.0
-                end
-            end
-
             for T in RANDN_FLOAT_TYPES_BACKEND
                 s0 = AK.randn_scalar(seed, alg, UInt64(42), T)
                 s1 = AK.randn_scalar(seed, alg, UInt64(43), T)
@@ -81,7 +119,6 @@ end
             end
         end
 
-        @test_throws ArgumentError AK.rand_float_open01(seed, AK.Philox(), UInt64(0), UInt32)
         @test_throws ArgumentError AK.randn_scalar(seed, AK.Philox(), UInt64(0), UInt32)
     end
 
@@ -130,6 +167,17 @@ end
         AK.randn!(rng_once, s12; prefer_threads, block_size=64)
         @test vcat(Array(s1), Array(s2)) == Array(s12)
         @test rng_once.offset == UInt64(217)
+
+        # Two odd-length fills (second starts at an odd offset) match one fill of the combined length
+        rng_split = AK.CounterRNG(UInt64(0x1234); alg=AK.Philox())
+        a = array_from_host(zeros(Float32, 5))
+        b = array_from_host(zeros(Float32, 5))
+        AK.randn!(rng_split, a; prefer_threads)
+        AK.randn!(rng_split, b; prefer_threads)
+
+        ab = array_from_host(zeros(Float32, 10))
+        AK.randn!(AK.CounterRNG(UInt64(0x1234); alg=AK.Philox()), ab; prefer_threads)
+        @test vcat(Array(a), Array(b)) == Array(ab)
 
         empty = array_from_host(zeros(Float32, 0))
         stream_offset = rng_stream.offset

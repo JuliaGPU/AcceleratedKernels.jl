@@ -83,7 +83,7 @@ That raw unsigned value is then mapped as follows:
 - Floats: mantissa construction onto a uniform grid in `[0, 1)` ([read more](https://lomont.org/posts/2017/unit-random/))
 - Bool: `true` if the raw `UInt` draw is odd (`isodd(u)`), otherwise `false`
 
-`AK.randn!` uses Box-Muller with midpoint-mapped open-interval uniforms in `(0, 1)`.
+`AK.randn!` uses Box-Muller, with fast polynomial `log` and `sincospi` evaluated directly on the raw random bits (adapted from [PhiloxRNG.jl](https://github.com/medyan-dev/PhiloxRNG.jl)). These avoid libm calls and `Float64` widening, so `Float32` output is supported on devices without `Float64`.
 
 #### Algorithms currently available
 

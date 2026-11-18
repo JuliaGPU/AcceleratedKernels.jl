@@ -13,6 +13,20 @@ const ALLOWED_RANDN_SCALARS = Union{
 end
 
 
+# Box-Muller transform from raw random bits: `u_radius` sets the radius, `u_angle` the angle.
+# `sqrt_llvm` skips the DomainError branch of `sqrt`; the argument is always non-negative here.
+@inline function _box_muller(
+    ::Type{T},
+    u_radius::UIntType,
+    u_angle::UIntType,
+)::Tuple{T, T} where {T <: Union{Float32, Float64}, UIntType <: Union{UInt32, UInt64}}
+    radius = Base.sqrt_llvm(T(-2) * _fast_log(T, u_radius))
+    stheta, ctheta = _fast_sincospi(T, u_angle)
+    return radius * ctheta, radius * stheta
+end
+
+
+# One UInt64 draw per pair: the two 32-bit halves drive the radius and angle respectively
 @inline function randn_pair(
     seed::UInt64,
     alg::CounterRNGAlgorithm,
@@ -20,15 +34,11 @@ end
     ::Type{Float32},
 )::Tuple{Float32, Float32}
     u = rand_uint(seed, alg, pair_counter, UInt64)
-    u1 = _uint32_to_open_unit_float32_midpoint(_u32_lo(u))
-    u2 = _uint32_to_open_unit_float32_midpoint(_u32_hi(u))
-    radius = sqrt(-2.0f0 * log(u1))
-    theta = Float32(2pi) * u2
-    stheta, ctheta = sincos(theta)
-    return radius * ctheta, radius * stheta
+    return _box_muller(Float32, _u32_lo(u), _u32_hi(u))
 end
 
 
+# Two UInt64 draws per pair, at counters `2 * pair_counter` (radius) and `2 * pair_counter + 1` (angle)
 @inline function randn_pair(
     seed::UInt64,
     alg::CounterRNGAlgorithm,
@@ -36,12 +46,9 @@ end
     ::Type{Float64},
 )::Tuple{Float64, Float64}
     c0 = pair_counter << 1
-    u1 = rand_float_open01(seed, alg, c0, Float64)
-    u2 = rand_float_open01(seed, alg, c0 + UInt64(1), Float64)
-    radius = sqrt(-2.0 * log(u1))
-    theta = Float64(2pi) * u2
-    stheta, ctheta = sincos(theta)
-    return radius * ctheta, radius * stheta
+    u_radius = rand_uint(seed, alg, c0, UInt64)
+    u_angle = rand_uint(seed, alg, c0 + UInt64(1), UInt64)
+    return _box_muller(Float64, u_radius, u_angle)
 end
 
 
@@ -71,14 +78,27 @@ end
 end
 
 
-# `Val{ODD}` keeps parity in the type domain so each specialization (`ODD==0` / `ODD==1`)
-# can fold index bias at compile time.
-# - `Val{0}` => even-offset pair writes at indices `(2i-1, 2i)` so bias is `-1`
-# - `Val{1}` => odd-offset pair writes at indices `(2i, 2i+1)` after prefix handling so bias is `0`
+# `Val{ODD}` keeps offset parity in the type domain so each specialization (`ODD==0` / `ODD==1`)
+# can fold index bias and head handling at compile time.
+# - `Val{0}` => pair `i` writes at indices `(2i-1, 2i)` so bias is `-1`
+# - `Val{1}` => pair `i` writes at indices `(2i-2, 2i-1)` so bias is `-2`
 @inline _randn_i0_bias(::Val{0}) = -1
-@inline _randn_i0_bias(::Val{1}) = 0
+@inline _randn_i0_bias(::Val{1}) = -2
 
 
+# Only the first pair at an odd offset has a `z0` that falls before `v[1]`
+@inline _randn_head_in_bounds(::Val{0}, i0) = true
+@inline _randn_head_in_bounds(::Val{1}, i0) = i0 >= 1
+
+
+#=
+Fill `v` from the Box-Muller pairs overlapping the normal counters
+`[initial_offset, initial_offset + length(v))`, with one task/thread per pair.
+
+When the offset or end is odd, the first or last pair straddles the array bounds; the out-of-bounds
+half is computed and discarded, so `v[i]` depends only on its counter `initial_offset + i - 1`.
+This keeps head and tail handling inside the single parallel launch (no scalar writes).
+=#
 @inline function _randn_core!(
     v::AbstractArray{T}, seed, alg, initial_offset,
     backend, max_tasks, min_elems, prefer_threads, block_size,
@@ -86,38 +106,31 @@ end
 ) where {T, ODD}
 
     len = length(v)
-    prefix_len = ODD
 
-    # If offset is odd, need to individually handle the first element.
-    prefix_len == 1 && @allowscalar @inbounds v[1] = randn_scalar(seed, alg, initial_offset, T)
+    # Pairs covering counters `[initial_offset, initial_offset + len)`
+    pair_start = initial_offset >> 1
+    pair_count = (len + ODD + 1) >> 1
 
-    # Stream is now even-aligned, so can foreachindex through the pairs.
-    pair_start = (initial_offset + UInt64(prefix_len)) >> 1
-
-    # Capture `Val(ODD)` into the closure so bias stays a compile-time constant inside the loop.
+    # Capture `Val(ODD)` into the closure so parity handling stays compile-time inside the loop.
     odd_val = Val(ODD)
-    i0_bias = _randn_i0_bias(odd_val)
-    remaining_len = len - prefix_len
-    pair_count = remaining_len >> 1
 
-    if pair_count > 0
-        foreachindex(
-            Base.OneTo(pair_count), backend;
-            max_tasks, min_elems, prefer_threads, block_size,
-        ) do i
-            pair_counter = pair_start + _counter_from_index(i)
-            z0, z1 = randn_pair(seed, alg, pair_counter, T)
-            i0 = (i << 1) + _randn_i0_bias(odd_val)
+    foreachindex(
+        Base.OneTo(pair_count), backend;
+        max_tasks, min_elems, prefer_threads, block_size,
+    ) do i
+        pair_counter = pair_start + _counter_from_index(i)
+        z0, z1 = randn_pair(seed, alg, pair_counter, T)
+        i0 = (i << 1) + _randn_i0_bias(odd_val)
+
+        if 1 < i < pair_count
+            # Interior pairs always lie fully inside `v`; unconditional stores can be merged
             @inbounds v[i0] = z0
             @inbounds v[i0 + 1] = z1
+        else
+            # Boundary pairs may straddle either end of `v`
+            _randn_head_in_bounds(odd_val, i0) && (@inbounds v[i0] = z0)
+            i0 + 1 <= len && (@inbounds v[i0 + 1] = z1)
         end
-    end
-
-    # If an extra element remains after pair writing, fill it individually.
-    tail_index = (pair_count << 1) + i0_bias + 2
-    if tail_index <= len
-        tail_counter = initial_offset + UInt64(tail_index - 1)
-        @allowscalar @inbounds v[tail_index] = randn_scalar(seed, alg, tail_counter, T)
     end
 
     return v
@@ -142,7 +155,8 @@ end
 Fill `v` in-place with pseudo-random samples from a standard normal distribution.
 
 For `v[i]`, the normal stream counter is `rng.offset + UInt64(i - 1)` in linear indexing order.
-Values are generated using Box-Muller from midpoint-open uniforms in `(0, 1)`.
+Values are generated using Box-Muller, with polynomial `log` and `sincospi` evaluated directly on
+the raw random bits in the requested precision (`Float16` is computed in `Float32`).
 
 After filling `v`, `rng.offset` advances by `length(v)`.
 
