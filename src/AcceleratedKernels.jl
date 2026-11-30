@@ -16,6 +16,7 @@ using GPUArraysCore: AnyGPUArray, @allowscalar
 using KernelAbstractions
 using KernelAbstractions: @context
 using Random
+import PhiloxRNG
 import UnsafeAtomics
 
 

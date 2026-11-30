@@ -5,23 +5,40 @@
 # Construct UInt64 by bit concatenation of two UInt32s
 @inline _u64_from_u32s(lo::UInt32, hi::UInt32)::UInt64 = (UInt64(hi) << 32) | UInt64(lo)
 
-# Leftmost 32 bits of a*b cast to UInt64s
-@inline _mulhi_u32(a::UInt32, b::UInt32)::UInt32 = UInt32((UInt64(a) * UInt64(b)) >> 32)
-
-# 32-bit rotate left by r positions
-@inline _rotl32(x::UInt32, r::UInt32)::UInt32 = bitrotate(x, Int32(r))
-
 # Get counter used for CounterRNG from element index
 @inline _counter_from_index(i)::UInt64 = UInt64(i - one(i))
 
 
-@inline _default_rng_from_backend(backend::Backend) = backend == CPU_BACKEND ? StreamRNG() : CounterRNG()
+#=
+Fill `v` without an explicit RNG. On the CPU backend this uses a fresh auto-seeded `StreamRNG` with
+AK's parallel fill. On other backends it forwards to the array package's own `Random` implementation
+(e.g. GPUArrays' Philox RNG for CUDA and Metal arrays), so AK does not duplicate the GPU `Random`
+front end; AK's keyword settings do not apply there. Pass an explicit `CounterRNG` for fills that
+are identical across backends.
+=#
+@inline function _fill_default!(
+    ak_fill!,
+    random_fill!,
+    v::AbstractArray,
+    backend::Backend;
+    max_tasks::Int,
+    min_elems::Int,
+    prefer_threads::Bool,
+    block_size::Int,
+)
+    if backend == CPU_BACKEND
+        return ak_fill!(StreamRNG(), v, backend; max_tasks, min_elems, prefer_threads, block_size)
+    else
+        random_fill!(v)
+        return v
+    end
+end
 
 
 # Shared allocation + fill helper for rand/randn convenience constructors.
 @inline function _allocate_and_fill_rand(
     fill!,
-    rng::CounterRNG,
+    rng::AbstractAKRNG,
     backend::Backend,
     ::Type{T},
     dims::Integer...;
@@ -37,6 +54,64 @@
     dims_int = Base.map(Int, dims)
     v = KernelAbstractions.allocate(backend, T, dims_int)
     fill!(rng, v, backend; max_tasks, min_elems, prefer_threads, block_size)
+    return v
+end
+
+
+#=
+Fill `v` from groups of `G` consecutive outputs (e.g. one Philox block, or one Box-Muller pair),
+with one task/thread per group overlapping the counters `[initial_offset, initial_offset + length(v))`.
+`group_fn(seed, alg, g, T)` (e.g. `rand_group` or `randn_group`) returns the `G` outputs for counters
+`g * G` to `g * G + G - 1`. It is called directly rather than through a captured closure, which ran
+~1.5x slower on CPU.
+
+When the offset or end is not a multiple of `G`, the first or last group straddles the array bounds;
+its out-of-bounds outputs are computed and discarded, so `v[i]` depends only on its counter
+`initial_offset + i - 1`. This keeps head and tail handling inside the single parallel launch.
+=#
+@inline function _fill_groups!(
+    group_fn::F,
+    seed::UInt64,
+    alg::CounterRNGAlgorithm,
+    v::AbstractArray{T},
+    initial_offset::UInt64,
+    ::Val{G},
+    backend::Backend,
+    max_tasks::Int,
+    min_elems::Int,
+    prefer_threads::Bool,
+    block_size::Int,
+) where {F, T, G}
+
+    len = length(v)
+    iszero(len) && return v
+
+    # Position of v[1] within its group, and the groups covering all of v
+    head = Int(initial_offset % UInt64(G))
+    group_start = initial_offset ÷ UInt64(G)
+    group_count = cld(len + head, G)
+
+    foreachindex(
+        Base.OneTo(group_count), backend;
+        max_tasks, min_elems, prefer_threads, block_size,
+    ) do i
+        outs = group_fn(seed, alg, group_start + _counter_from_index(i), T)
+        i0 = (i - 1) * G + 1 - head
+
+        if 1 < i < group_count
+            # Interior groups always lie fully inside `v`; unconditional stores can be merged
+            for k in 1:G
+                @inbounds v[i0 + k - 1] = outs[k]
+            end
+        else
+            # Boundary groups may straddle either end of `v`
+            for k in 1:G
+                j = i0 + k - 1
+                1 <= j <= len && (@inbounds v[j] = outs[k])
+            end
+        end
+    end
+
     return v
 end
 
@@ -72,37 +147,11 @@ end
 
 
 #=
-Every RNG algorithm implements rand_uint(seed, alg, counter, UInt32/UInt64).
-This is the fallback for unsupported RNG algorithms.
+Internal interface: each counter RNG algorithm implements
+`rand_uint(seed::UInt64, alg, counter::UInt64, ::Type{UInt32 / UInt64})`, deterministically mapping
+`(seed, alg, counter)` to raw random bits; type conversion is handled separately by `rand_scalar`.
+This is the fallback for unsupported algorithms.
 =#
-"""
-    rand_uint(seed::UInt64, alg::CounterRNGAlgorithm, counter::UInt64, ::Type{UIntType}) -> UIntType
-    where {UIntType <: Union{UInt32, UInt64}}
-
-Low-level extension point for counter-based RNG algorithms used by [`CounterRNG`](@ref).
-
-`rand_uint` must deterministically map `(seed, alg, counter)` to a raw unsigned integer of the
-requested width. Custom algorithms should implement methods for both:
-
-- `rand_uint(seed::UInt64, alg::MyAlg, counter::UInt64, ::Type{UInt32})::UInt32`
-- `rand_uint(seed::UInt64, alg::MyAlg, counter::UInt64, ::Type{UInt64})::UInt64`
-
-These methods are used internally by [`rand!`](@ref), [`rand`](@ref), [`randn!`](@ref), and
-[`randn`](@ref) to generate integers, floats, and normal samples.
-
-# Requirements
-- The mapping must be deterministic for fixed `seed`, `alg`, and `counter`.
-- Implement both `UInt32` and `UInt64` widths.
-- The method should return raw random bits; higher-level type conversion is handled by AK separately.
-
-# Notes
-- `counter` is the logical stream position (typically the array index).
-- For block-based algorithms such as Philox or Threefry, the `UInt32` and `UInt64` methods may
-  share an internal block computation.
-- The fallback method throws an `ArgumentError` for algorithms that do not implement `rand_uint`.
-
-See also: [`CounterRNGAlgorithm`](@ref), [`CounterRNG`](@ref).
-"""
 @inline function rand_uint(
     ::UInt64,
     alg::CounterRNGAlgorithm,

@@ -1,4 +1,4 @@
-const RAND_ALGS = (AK.SplitMix64(), AK.Philox(), AK.Threefry())
+const RAND_ALGS = (AK.Philox(),)
 const RAND_SCALAR_TYPES_ALL = (
     UInt8, UInt16, UInt32, UInt64,
     Int8, Int16, Int32, Int64,
@@ -13,6 +13,10 @@ const RUN_FLOAT64_RAND_TESTS = IS_CPU_BACKEND
 
 
 _is_unit_interval(v) = all(x -> !isnan(x) && zero(x) <= x < one(x), v)
+
+
+# AK's default RNG on the CPU backend, with an explicit seed (other backends forward to `Random`)
+_default_rng(seed) = AK.StreamRNG(seed)
 
 
 function _rand_fill_reference!(
@@ -39,9 +43,7 @@ end
 
 @testset "rand" begin
     @testset "constructors" begin
-        @test AK.CounterRNG(0x1; alg=AK.SplitMix64()) isa AK.CounterRNG{AK.SplitMix64}
         @test AK.CounterRNG(UInt32(0x1); alg=AK.Philox()) isa AK.CounterRNG{AK.Philox}
-        @test AK.CounterRNG(UInt16(123); alg=AK.Threefry()) isa AK.CounterRNG{AK.Threefry}
         @test AK.CounterRNG(UInt32(300)).seed == UInt64(300)
         @test AK.CounterRNG(UInt32(300)).offset == UInt64(0)
         @test AK.CounterRNG(0x1; offset=17).offset == UInt64(17)
@@ -134,8 +136,6 @@ end
         @test AK._u32_hi(word) == hi
         @test AK._u32_lo(word) == lo
         @test AK._u64_from_u32s(lo, hi) == word
-        @test AK._mulhi_u32(0xffffffff % UInt32, 0xffffffff % UInt32) == 0xfffffffe % UInt32
-        @test AK._rotl32(0b10000000000000000000000000000001 % UInt32, UInt32(1)) == 0b11 % UInt32
         @test AK._counter_from_index(1) == UInt64(0)
         @test AK._counter_from_index(17) == UInt64(16)
 
@@ -197,19 +197,18 @@ end
             end
         end
 
-        rng_splitmix = AK.CounterRNG(0x31415926; alg=AK.SplitMix64())
-        for c in (UInt64(0), UInt64(1), UInt64(17), UInt64(1023))
-            @test AK.rand_uint(rng_splitmix.seed, rng_splitmix.alg, c, UInt32) == AK._u32_hi(
-                AK.rand_uint(rng_splitmix.seed, rng_splitmix.alg, c, UInt64)
-            )
-        end
+        # Philox blocks come from PhiloxRNG.jl, which tests them against Random123's known-answer
+        # vectors. Check AK's layout on top: block `b` is `philox4x32_10(b, 0, seed)`; 64-bit counter
+        # `c` is half `c % 2` of block `c ÷ 2`; 32-bit counter `c` is lane `c % 4` of block `c ÷ 4`
+        # in the 32-bit key domain
+        seed = 0xabcdef1234567890
+        for c in (UInt64(0), UInt64(1), UInt64(6), UInt64(1023))
+            x = AK.PhiloxRNG.philox4x32_10(c >> 1, UInt64(0), seed)
+            half = iseven(c) ? AK._u64_from_u32s(x[1], x[2]) : AK._u64_from_u32s(x[3], x[4])
+            @test AK.rand_uint(seed, AK.Philox(), c, UInt64) == half
 
-        for alg in (AK.Philox(), AK.Threefry())
-            rng = AK.CounterRNG(0xabcdef1234567890; alg)
-            for c in (UInt64(0), UInt64(1), UInt64(17), UInt64(1023))
-                @test AK._u32_lo(AK.rand_uint(rng.seed, rng.alg, c, UInt64)) ==
-                      AK.rand_uint(rng.seed, rng.alg, c, UInt32)
-            end
+            y = AK.PhiloxRNG.philox4x32_10(c >> 2, UInt64(0), xor(seed, AK.PHILOX4X32_DOMAIN_U32))
+            @test AK.rand_uint(seed, AK.Philox(), c, UInt32) == y[(c & 3) + 1]
         end
     end
 
@@ -340,23 +339,67 @@ end
     end
 
 
+    @testset "StreamRNG" begin
+        if IS_CPU_BACKEND
+            # Long enough for 3 tasks at the minimum elements per task, forcing the jump-ahead path
+            n = 3 * AK.XOSHIRO_MIN_ELEMS_PER_TASK + 1
+
+            # Matches a sequential scalar loop over Base's Xoshiro from the same state, for every type.
+            # The next draw checks the advanced state.
+            for T in RAND_SCALAR_TYPES_ALL
+                rng = AK.StreamRNG(0x1234)
+                st = rng.state
+                xoshiro = Random.Xoshiro(st.s0, st.s1, st.s2, st.s3)
+
+                x = AK.rand!(rng, zeros(T, n); max_tasks=3)
+                @test x == [rand(xoshiro, T) for _ in 1:n]
+                @test AK.rand!(rng, zeros(UInt64, 1))[1] == rand(xoshiro, UInt64)
+            end
+
+            # Identical values and final state regardless of the number of tasks
+            rng1 = AK.StreamRNG(0x99)
+            rngn = AK.StreamRNG(0x99)
+            x1 = AK.rand!(rng1, zeros(n); max_tasks=1)
+            xn = AK.rand!(rngn, zeros(n); max_tasks=3)
+            @test x1 == xn
+            @test rng1.state == rngn.state
+
+            # Two consecutive fills match one fill of the combined length
+            rng_split = AK.StreamRNG(0x5)
+            ab = vcat(AK.rand!(rng_split, zeros(5)), AK.rand!(rng_split, zeros(5)))
+            @test ab == AK.rand!(AK.StreamRNG(0x5), zeros(10))
+        else
+            @test_throws ArgumentError AK.rand!(AK.StreamRNG(0x1), array_from_host(zeros(Float32, 16)))
+        end
+    end
+
+
     @testset "rand! convenience" begin
         ref1 = array_from_host(zeros(Float32, 1024))
         ref2 = array_from_host(zeros(Float32, 1024))
         x1 = array_from_host(zeros(Float32, 1024))
         x2 = array_from_host(zeros(Float32, 1024))
 
-        Random.seed!(0xabcdef)
-        seed1 = Random.rand(Random.default_rng(), UInt64)
-        AK.rand!(AK.CounterRNG(seed1; alg=AK.Philox()), ref1; prefer_threads, block_size=64)
-        seed2 = Random.rand(Random.default_rng(), UInt64)
-        AK.rand!(AK.CounterRNG(seed2; alg=AK.Philox()), ref2; prefer_threads, block_size=64)
+        if IS_CPU_BACKEND
+            # A fresh StreamRNG per call, auto-seeded from Random's default RNG
+            Random.seed!(0xabcdef)
+            seed1 = Random.rand(Random.default_rng(), UInt64)
+            AK.rand!(_default_rng(seed1), ref1; prefer_threads, block_size=64)
+            seed2 = Random.rand(Random.default_rng(), UInt64)
+            AK.rand!(_default_rng(seed2), ref2; prefer_threads, block_size=64)
 
-        Random.seed!(0xabcdef)
-        AK.rand!(x1; prefer_threads, block_size=64)
-        AK.rand!(x2; prefer_threads, block_size=64)
-        @test Array(x1) == Array(ref1)
-        @test Array(x2) == Array(ref2)
+            Random.seed!(0xabcdef)
+            AK.rand!(x1; prefer_threads, block_size=64)
+            AK.rand!(x2; prefer_threads, block_size=64)
+            @test Array(x1) == Array(ref1)
+            @test Array(x2) == Array(ref2)
+        else
+            # Forwarded to the array package's own `Random.rand!`
+            AK.rand!(x1; prefer_threads, block_size=64)
+            AK.rand!(x2; prefer_threads, block_size=64)
+            @test _is_unit_interval(Array(x1))
+            @test Array(x1) != Array(x2)
+        end
 
         x_bad = zeros(UInt128, 16)
         @test_throws ArgumentError AK.rand!(x_bad; prefer_threads)
@@ -415,35 +458,27 @@ end
         # Warm-up first call path so one-time compilation/backend init does not perturb RNG checks.
         AK.rand(BACKEND, Float32, 1; prefer_threads, block_size=64)
 
-        # Auto-seeded constructor should match explicit seed capture from default RNG.
-        Random.seed!(0x9abc)
-        seed = Random.rand(Random.default_rng(), UInt64)
-        ref = AK.rand(AK.CounterRNG(seed; alg=AK.Philox()), BACKEND, Float32, 64; prefer_threads, block_size=64)
-        Random.seed!(0x9abc)
-        x = AK.rand(BACKEND, Float32, 64; prefer_threads, block_size=64)
-        @test Array(x) == Array(ref)
-
-        # Auto-seeded convenience without explicit type should use backend-dependent default type.
-        Random.seed!(0x4242)
-        seed_default = Random.rand(Random.default_rng(), UInt64)
-        ref_default = AK.rand(
-            AK.CounterRNG(seed_default; alg=AK.Philox()),
-            BACKEND,
-            default_alloc_type,
-            64;
-            prefer_threads,
-            block_size=64,
-        )
-        Random.seed!(0x4242)
+        # Without an explicit type, the element type defaults by backend
         x_default = AK.rand(BACKEND, 64; prefer_threads, block_size=64)
         @test eltype(x_default) === default_alloc_type
-        @test Array(x_default) == Array(ref_default)
+        @test size(x_default) == (64,)
+        @test _is_unit_interval(Array(x_default))
+
+        if IS_CPU_BACKEND
+            # Auto-seeded StreamRNG should match explicit seed capture from Random's default RNG
+            Random.seed!(0x9abc)
+            seed = Random.rand(Random.default_rng(), UInt64)
+            ref = AK.rand(_default_rng(seed), BACKEND, Float32, 64; prefer_threads, block_size=64)
+            Random.seed!(0x9abc)
+            x = AK.rand(BACKEND, Float32, 64; prefer_threads, block_size=64)
+            @test Array(x) == Array(ref)
+        end
 
         # Convenience without backend should default to CPU backend and Float64.
         Random.seed!(0x4545)
         seed_cpu_default = Random.rand(Random.default_rng(), UInt64)
         ref_cpu_default = AK.rand(
-            AK.CounterRNG(seed_cpu_default; alg=AK.Philox()),
+            _default_rng(seed_cpu_default),
             AK.get_backend([]),
             Float64,
             64;
@@ -459,7 +494,7 @@ end
         Random.seed!(0x5656)
         seed_cpu_typed = Random.rand(Random.default_rng(), UInt64)
         ref_cpu_typed = AK.rand(
-            AK.CounterRNG(seed_cpu_typed; alg=AK.Philox()),
+            _default_rng(seed_cpu_typed),
             AK.get_backend([]),
             Float32,
             64;
@@ -471,12 +506,14 @@ end
         @test eltype(x_cpu_typed_no_rng) === Float32
         @test Array(x_cpu_typed_no_rng) == Array(ref_cpu_typed)
 
-        # Reseeding should reproduce the same auto-seeded draw.
-        Random.seed!(0x7777)
-        x1 = AK.rand(BACKEND, Float32, 64; prefer_threads, block_size=64)
-        Random.seed!(0x7777)
-        x2 = AK.rand(BACKEND, Float32, 64; prefer_threads, block_size=64)
-        @test Array(x1) == Array(x2)
+        # Reseeding Random reproduces the auto-seeded CPU draw (other backends use their own RNG)
+        if IS_CPU_BACKEND
+            Random.seed!(0x7777)
+            x1 = AK.rand(BACKEND, Float32, 64; prefer_threads, block_size=64)
+            Random.seed!(0x7777)
+            x2 = AK.rand(BACKEND, Float32, 64; prefer_threads, block_size=64)
+            @test Array(x1) == Array(x2)
+        end
 
         @test_throws ArgumentError AK.rand(AK.CounterRNG(0x1), BACKEND, UInt128, 16; prefer_threads)
         @test_throws MethodError AK.rand(AK.CounterRNG(0x1), BACKEND, Float32, 16; prefer_threads, bad=:kwarg)

@@ -1,59 +1,61 @@
+# Philox4x32-10 (Random123), evaluated by PhiloxRNG.jl: 128-bit counter, 64-bit key (the seed),
+# 128 random bits per block
 struct Philox <: CounterRNGAlgorithm end
 
 
-# Philox magic numbers
-const PHILOX_M0 = UInt32(0xD256D193)
-const PHILOX_W0 = UInt32(0x9E3779B9)
-const PHILOX_ROUNDS = 7
+# 32-bit outputs pack 4 per block and 64-bit outputs 2 per block, so the two layouts use separate
+# key domains (SHA-512 initial hash value, nothing up the sleeve)
+const PHILOX4X32_DOMAIN_U32 = 0x510e527fade682d1
 
 
-@inline function _philox2x32_round(x0::UInt32, x1::UInt32, k0::UInt32)
-    lo = PHILOX_M0 * x0
-    hi = _mulhi_u32(PHILOX_M0, x0)
-    y0 = xor(xor(hi, k0), x1)
-    y1 = lo
-    return y0, y1
+# Evaluate block `block` of the stream for `seed`: the seed is the 64-bit key, and the block index
+# fills the low 64 bits of the counter
+@inline function _philox4x32_block(seed::UInt64, block::UInt64)::NTuple{4, UInt32}
+    return PhiloxRNG.philox4x32_10(block, UInt64(0), seed)
 end
 
 
-# Evaluate one Philox block at `counter`, returning two 32-bit lanes `(x0, x1)`
-@inline function _philox2x32_block(
-    seed::UInt64,
-    counter::UInt64,
-)::Tuple{UInt32, UInt32}
-    x0 = _u32_lo(counter)
-    x1 = _u32_hi(counter)
-
-    k0 = splitmix32_from_u64(seed)
-
-    @inbounds for _ in 1:PHILOX_ROUNDS
-        x0, x1 = _philox2x32_round(x0, x1, k0)
-        k0 += PHILOX_W0
-    end
-
-    return x0, x1
-end
-
-
-# Return lane 0 from the single Philox block at `counter`
+# Counter `c` is lane `c % 4` of block `c ÷ 4`, in the 32-bit key domain
 @inline function rand_uint(
     seed::UInt64,
     alg::Philox,
     counter::UInt64,
     ::Type{UInt32},
 )::UInt32
-    x0, _ = _philox2x32_block(seed, counter)
-    return x0
+    x = _philox4x32_block(xor(seed, PHILOX4X32_DOMAIN_U32), counter >> 2)
+    lane = counter & UInt64(0x3)
+    return ifelse(lane == 0, x[1], ifelse(lane == 1, x[2], ifelse(lane == 2, x[3], x[4])))
 end
 
 
-# Build UInt64 from the two lanes `(x0, x1)` of the same Philox block at `counter`
+# Counter `c` is half `c % 2` of block `c ÷ 2`
 @inline function rand_uint(
     seed::UInt64,
     alg::Philox,
     counter::UInt64,
     ::Type{UInt64},
 )::UInt64
-    x0, x1 = _philox2x32_block(seed, counter)
-    return _u64_from_u32s(x0, x1)
+    x = _philox4x32_block(seed, counter >> 1)
+    return iseven(counter) ? _u64_from_u32s(x[1], x[2]) : _u64_from_u32s(x[3], x[4])
+end
+
+
+# Elements per group in `rand!`: 32-bit scalars fill 4 elements per block, 64-bit scalars 2
+@inline function _rand_group_size(::Philox, ::Type{T}) where {T}
+    return _rand_scalar_uint_type(T) === UInt32 ? Val(4) : Val(2)
+end
+
+
+# All scalars from block `group`, identical to `rand_scalar` at counters `group * G` onwards
+@inline function rand_group(seed::UInt64, alg::Philox, group::UInt64, ::Type{T}) where {T}
+    if _rand_scalar_uint_type(T) === UInt32
+        x = _philox4x32_block(xor(seed, PHILOX4X32_DOMAIN_U32), group)
+        return Base.map(u -> _rand_scalar_from_uint(T, u), x)
+    else
+        x = _philox4x32_block(seed, group)
+        return (
+            _rand_scalar_from_uint(T, _u64_from_u32s(x[1], x[2])),
+            _rand_scalar_from_uint(T, _u64_from_u32s(x[3], x[4])),
+        )
+    end
 end

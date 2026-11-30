@@ -15,65 +15,52 @@ Abstract supertype for AcceleratedKernels RNG objects, such as [`CounterRNG`](@r
 abstract type AbstractAKRNG end
 
 
-"""
-    CounterRNGAlgorithm
-
-Abstract supertype for algorithms used by [`CounterRNG`](@ref).
-
-To define a custom counter-based RNG algorithm, subtype `CounterRNGAlgorithm` and implement
-[`rand_uint`](@ref) for both `UInt32` and `UInt64` outputs.
-"""
+# Internal algorithm supertypes: `Philox` is currently the only `CounterRNG` algorithm, and
+# `Xoshiro256PP` the only `StreamRNG` algorithm
 abstract type CounterRNGAlgorithm end
-
-
-"""
-    StreamRNGAlgorithm
-
-Abstract supertype for algorithms used by [`StreamRNG`](@ref).
-"""
 abstract type StreamRNGAlgorithm end
 
 
-"""
-    StreamRNGState
-
-Abstract supertype for mutable stream RNG state objects stored by [`StreamRNG`](@ref).
-"""
+# Internal supertype for stream states: immutable values, replaced by `StreamRNG` as it advances
 abstract type StreamRNGState end
 
 
-"""
-    stream_init_state(seed::UInt64, alg::StreamRNGAlgorithm) -> StreamRNGState
-
-Extension point for stream RNG algorithms to build their initial mutable state from `seed`.
-"""
+# Internal: build an algorithm's initial stream state from `seed`
 @inline function stream_init_state(seed::UInt64, alg::StreamRNGAlgorithm)::StreamRNGState
     throw(ArgumentError("No stream_init_state implementation for RNG algorithm: $(typeof(alg))"))
 end
 
 
 """
-    StreamRNG(seed::Integer; alg::StreamRNGAlgorithm, state::Union{Nothing, StreamRNGState}=nothing)
+    StreamRNG(
+        seed::Integer;
+        alg::StreamRNGAlgorithm=Xoshiro256PP(),
+        state::Union{Nothing, StreamRNGState}=nothing,
+    )
 
-Stateful stream RNG container.
+Stateful stream RNG for the CPU backend.
 
 `StreamRNG` stores:
 - `seed`
-- algorithm (`alg`)
-- mutable stream state (`state::StreamRNGState`)
+- algorithm (`alg`): `Xoshiro256PP()`, the only (and default) algorithm
+- current stream state (`state`), initialised from `seed` via SplitMix64 unless given
 
-If `state` is not provided, it is initialised via [`stream_init_state`](@ref).
+Constructors:
+- `StreamRNG(seed::Integer; alg::StreamRNGAlgorithm=Xoshiro256PP(), state=nothing)`
+  Uses an explicit non-negative seed.
+- `StreamRNG(; alg::StreamRNGAlgorithm=Xoshiro256PP(), state=nothing)`
+  Auto-seeds once using `Base.rand(UInt64)`.
 """
-mutable struct StreamRNG{A <: StreamRNGAlgorithm} <: AbstractAKRNG
+mutable struct StreamRNG{A <: StreamRNGAlgorithm, S <: StreamRNGState} <: AbstractAKRNG
     const seed::UInt64
     const alg::A
-    state::StreamRNGState
+    state::S
 end
 
 
 function StreamRNG(
     seed::Integer;
-    alg::StreamRNGAlgorithm,
+    alg::StreamRNGAlgorithm=Xoshiro256PP(),
     state::Union{Nothing, StreamRNGState}=nothing,
 )
     @argcheck seed >= 0 "Seed must be a non-negative integer"
@@ -167,11 +154,10 @@ include("utilities.jl")
 # Algorithm-specific integer generators
 include("splitmix.jl")
 include("philox.jl")
-include("threefry.jl")
 include("rand_cpu.jl")
 
 # Normally distributed scalar generators and randn!
-include("fastmath.jl")
+include("ziggurat.jl")
 include("randn.jl")
 
 
@@ -198,8 +184,14 @@ Fill `v` in-place with pseudo-random values using `rng`.
 
 - For [`CounterRNG`](@ref), each `v[i]` uses counter
   `rng.offset + UInt64(i - 1)` in linear indexing order, and `rng.offset` advances by `length(v)`.
-- For `StreamRNG{Xoshiro256PP}`, only CPU backend + dense arrays are currently supported, and
-  `rng.state` is advanced by the CPU stream implementation.
+- For [`StreamRNG`](@ref) with `Xoshiro256PP` (CPU backend only), `v[i]` is the `i`th output of the
+  Xoshiro256++ stream from `rng.state` in linear indexing order, and `rng.state` advances by
+  `length(v)` steps. Each value is converted exactly as Base's scalar `rand(::Xoshiro, T)`, so the
+  result equals a sequential loop over a `Random.Xoshiro` with the same state, regardless of the
+  number of tasks used.
+- Without `rng`: a fresh auto-seeded `StreamRNG()` on the CPU backend. On other backends this
+  forwards to the array package's own `Random.rand!(v)` (GPUArrays' RNG for JuliaGPU backends), and
+  the keyword settings are unused; pass a `CounterRNG` for values identical across backends.
 
 Supported scalar element types are:
 - `UInt8`, `UInt16`, `UInt32`, `UInt64`
@@ -207,7 +199,7 @@ Supported scalar element types are:
 - `Float16`, `Float32`, `Float64`
 - `Bool`
 
-Semantics:
+Semantics for [`CounterRNG`](@ref):
 - Unsigned integers: raw random bit patterns of requested width.
 - Signed integers: corresponding unsigned patterns reinterpreted as signed.
 - Floats: mantissa-based conversion from `UInt32`/`UInt64` into `[0, 1)`, uniform over the
@@ -236,12 +228,11 @@ function rand!(
         # Local isbits captures from mutable rng object
         seed, alg, initial_offset = crng.seed, crng.alg, crng.offset
 
-        foreachindex(
-            v, backend;
-            max_tasks, min_elems, prefer_threads, block_size,
-        ) do i
-            @inbounds v[i] = rand_scalar(seed, alg, initial_offset + _counter_from_index(i), T)
-        end
+        # One block evaluation per group of elements
+        _fill_groups!(
+            rand_group, seed, alg, v, initial_offset, _rand_group_size(alg, T),
+            backend, max_tasks, min_elems, prefer_threads, block_size,
+        )
 
         crng.offset += UInt64(length(v))
         return v
@@ -250,9 +241,11 @@ function rand!(
     if rng isa StreamRNG{Xoshiro256PP}
         srng = rng::StreamRNG{Xoshiro256PP}
         @argcheck backend == CPU_BACKEND "StreamRNG with Xoshiro256PP is only supported on CPU backend"
-        @argcheck v isa DenseArray "StreamRNG with Xoshiro256PP currently supports dense arrays only"
 
-        _rand_cpu_xoshiro!(vec(v), srng; max_tasks, min_elems)
+        _xoshiro_fill_stream!(
+            _xoshiro_scalar_from_uint64, srng, v, Val(XOSHIRO_RAND_LANES);
+            max_tasks, min_elems,
+        )
         return v
     end
 
@@ -268,14 +261,29 @@ function rand!(
 end
 
 
-rand!(v::AbstractArray, args...; kwargs...) = rand!(
-    _default_rng_from_backend(get_backend(v)), v, args...; kwargs...
-)
+function rand!(
+    v::AbstractArray{T},
+    backend::Backend=get_backend(v);
+
+    # CPU settings
+    max_tasks::Int=Threads.nthreads(),
+    min_elems::Int=1,
+    prefer_threads::Bool=true,
+
+    # GPU settings
+    block_size::Int=256,
+) where T
+    @argcheck T <: ALLOWED_RAND_SCALARS "Unsupported eltype $T. Supported: $(ALLOWED_RAND_SCALARS)"
+    return _fill_default!(
+        rand!, Random.rand!, v, backend;
+        max_tasks, min_elems, prefer_threads, block_size,
+    )
+end
 
 
 """
     rand(
-        rng::CounterRNG,
+        rng::AbstractAKRNG,
         backend::Backend,
         ::Type{T},
         dims::Integer...;
@@ -293,12 +301,13 @@ Allocate an array of element type `T` on `backend` with shape `dims`, fill it in
 [`rand!`](@ref), and return it.
 
 Convenience overloads:
-- `rng` omitted: uses a fresh `CounterRNG()`.
+- `rng` omitted: allocates, then fills via [`rand!`](@ref) without an RNG (a fresh `StreamRNG()` on
+  CPU backend, the array package's `Random.rand!` otherwise).
 - `backend` omitted: defaults to `CPU_BACKEND`.
 - `T` omitted: defaults by backend (`Float64` on CPU backend, `Float32` otherwise).
 """
 function rand(
-    rng::CounterRNG,
+    rng::AbstractAKRNG,
     backend::Backend,
     ::Type{T},
     dims::Integer...;
@@ -319,14 +328,20 @@ function rand(
 end
 
 
-function rand(rng::CounterRNG, backend::Backend, dims::Integer...; kwargs...)
+function rand(rng::AbstractAKRNG, backend::Backend, dims::Integer...; kwargs...)
     DefaultScalarType = (backend == CPU_BACKEND) ? Float64 : Float32
     rand(rng, backend, DefaultScalarType, dims...; kwargs...)
 end
 
 
-rand(rng::CounterRNG, args...; kwargs...) = rand(rng, CPU_BACKEND, args...; kwargs...)
-rand(backend::Backend, args...; kwargs...) = rand(CounterRNG(), backend, args...; kwargs...)
+rand(rng::AbstractAKRNG, args...; kwargs...) = rand(rng, CPU_BACKEND, args...; kwargs...)
+function rand(backend::Backend, ::Type{T}, dims::Integer...; kwargs...) where T
+    @argcheck T <: ALLOWED_RAND_SCALARS "Unsupported eltype $T. Supported: $(ALLOWED_RAND_SCALARS)"
+    v = KernelAbstractions.allocate(backend, T, Base.map(Int, dims))
+    return rand!(v, backend; kwargs...)
+end
+rand(backend::Backend, dims::Integer...; kwargs...) =
+    rand(backend, (backend == CPU_BACKEND) ? Float64 : Float32, dims...; kwargs...)
 rand(::Type{T}, dims::Integer...; kwargs...) where {T} = rand(CPU_BACKEND, T, dims...; kwargs...)
 rand(dims::Integer...; kwargs...) = rand(CPU_BACKEND, dims...; kwargs...)
 rand(; kwargs...) = throw(ArgumentError("rand requires at least one dimension"))

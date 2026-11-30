@@ -1,7 +1,13 @@
 ### Random Number Generation
 
-Counter-based random generation for CPU and GPU backends with deterministic stream behaviour for a
-fixed `seed`, algorithm, and call sequence.
+Random generation for CPU and GPU backends with deterministic stream behaviour for a fixed `seed`
+and call sequence. Two RNG types are available:
+- `StreamRNG`: a parallelised Xoshiro256++ stream on the CPU backend, identical for any number of
+  threads; the CPU default
+- `CounterRNG`: counter-based (Philox), giving identical values on every backend, CPU or GPU
+
+Without an explicit RNG, GPU arrays are filled by their array package's own `Random.rand!` /
+`Random.randn!` (GPUArrays' RNG for JuliaGPU backends); AK does not duplicate that front end.
 
 Both in-place and allocation forms are supported:
 - Uniform: `AK.rand!`, `AK.rand`
@@ -23,16 +29,19 @@ This gives stream-consistent chunking:
 Calls that share the same `CounterRNG` instance concurrently are not thread-safe and may race on
 `offset`.
 
-`AK.rand!` and `AK.randn!` accept `rng::AK.CounterRNG`. Passing other RNG container types is not
-supported and will throw a `MethodError`.
+`AK.rand!` and `AK.randn!` accept `rng::AK.CounterRNG` on any backend, or `rng::AK.StreamRNG` on
+the CPU backend.
 
 #### Auto-seeded convenience behaviour
 
-Use an explicit `CounterRNG` when reproducibility is required.
+Use an explicit RNG when reproducibility is required.
 
-For convenience, calls without an explicit `rng` construct a fresh `CounterRNG()` on each call,
-using one auto-seeded `Base.rand(UInt64)` draw. Therefore repeated bare calls intentionally produce
-different outputs unless `Random.seed!()` is used first.
+For convenience, calls without an explicit `rng` on the CPU backend construct a fresh `StreamRNG()`
+on each call, using one auto-seeded `Base.rand(UInt64)` draw. Therefore repeated bare calls
+intentionally produce different outputs unless `Random.seed!()` is used first. On other backends,
+bare calls forward to the array package's `Random.rand!` / `Random.randn!`, which use that
+package's own RNG (seeded through it, not through `Random.seed!()`), and AK's keyword settings are
+unused.
 
 Examples:
 - `AK.rand!(v)`
@@ -40,8 +49,7 @@ Examples:
 - `AK.rand(backend, args...)`
 - `AK.randn(backend, args...)`
 
-These do **not** continue a shared stream across calls unless you pass the same explicit
-`CounterRNG`.
+These do **not** continue a shared stream across calls unless you pass the same explicit RNG.
 
 #### Allocation forms
 
@@ -50,7 +58,7 @@ Canonical forms:
 - `AK.randn(rng, backend, T, dims...)`
 
 Shared defaults:
-- omit `rng` -> fresh `CounterRNG()`
+- omit `rng` -> fresh `StreamRNG()` on the CPU backend, the array package's `Random` fill otherwise
 - omit `backend` -> CPU backend
 - omit `T` -> `Float64` on CPU backend, `Float32` otherwise
 
@@ -60,7 +68,7 @@ Common shorthands include:
 - `AK.rand(backend, dims...)`
 - and the corresponding `AK.randn(...)` variants
 
-For explicit `rng`, both `AK.rand` and `AK.randn` advance `rng.offset` by the number of generated
+For explicit `rng`, both `AK.rand` and `AK.randn` advance the stream by the number of generated
 elements, i.e. `prod(dims)`.
 
 #### Supported element types
@@ -76,60 +84,73 @@ elements, i.e. `prod(dims)`.
 
 #### Value generation semantics
 
-The core generator produces either a `UInt32` or `UInt64`, depending on the requested output type.
+For `CounterRNG`, the core generator produces either a `UInt32` or `UInt64`, depending on the requested output type.
 That raw unsigned value is then mapped as follows:
 - Unsigned integers: returned directly, or truncated if narrower
 - Signed integers: the corresponding unsigned bit pattern reinterpreted as signed, then truncated if narrower
 - Floats: mantissa construction onto a uniform grid in `[0, 1)` ([read more](https://lomont.org/posts/2017/unit-random/))
 - Bool: `true` if the raw `UInt` draw is odd (`isodd(u)`), otherwise `false`
 
-`AK.randn!` uses Box-Muller, with fast polynomial `log` and `sincospi` evaluated directly on the raw random bits (adapted from [PhiloxRNG.jl](https://github.com/medyan-dev/PhiloxRNG.jl)). These avoid libm calls and `Float64` widening, so `Float32` output is supported on devices without `Float64`.
+With `CounterRNG`, normal samples of each precision draw from their own independent stream (the seed
+is mixed with a per-precision constant), so mixing `AK.rand!` and `AK.randn!` calls of different
+element types on one `CounterRNG` never reuses random bits between elements.
 
-#### Algorithms currently available
+With `CounterRNG`, `AK.randn!` uses Box-Muller from [PhiloxRNG.jl](https://github.com/medyan-dev/PhiloxRNG.jl), with fast polynomial `log` and `sincospi` evaluated directly on the raw random bits. These avoid libm calls and `Float64` widening, so `Float32` output is supported on devices without `Float64`.
 
-- `SplitMix64` ([read more](https://rosettacode.org/wiki/Pseudo-random_numbers/Splitmix64))
-- `Philox` ([read more](https://www.thesalmons.org/john/random123/papers/random123sc11.pdf))
-- `Threefry` ([read more](https://www.thesalmons.org/john/random123/papers/random123sc11.pdf))
+#### CPU stream RNG
 
-`Philox` is the default algorithm for `CounterRNG()`.
+`StreamRNG` (default algorithm `Xoshiro256PP()`) holds a Xoshiro256++ state, seeded from `seed`
+via SplitMix64. For `AK.rand!(rng, v)` on the CPU backend:
+- `v[i]` is the `i`th output of the stream from `rng.state` in linear indexing order, converted
+  exactly as Base's scalar `rand(::Xoshiro, T)`; this equals a sequential loop over a
+  `Random.Xoshiro` with the same state
+- `rng.state` advances by `length(v)` steps, giving the same stream-consistent chunking as
+  `CounterRNG`
+- the result is identical for any number of tasks: each task jumps ahead to its first element in
+  bounded time (at most 64 precomputed power-of-two jumps), then advances several segments of the
+  stream in lockstep
+
+`AK.randn!(rng::StreamRNG, v)` follows the same rules, using the ziggurat method (as Base) with
+exactly one stream output per sample: in the rare rejection case, extra randomness comes from a
+local SplitMix64 sequence seeded by that output rather than from the stream. Values therefore
+differ from Base's `randn`, but are identical for any number of tasks.
+
+On an Apple M5 Pro, filling a 10M-element `Vector{Float64}` on a single task runs at ~22 GB/s with
+`AK.rand!` and ~8 GB/s with `AK.randn!`, matching single-threaded `Random.rand!` and
+`Random.randn!`; on 18 threads these reach ~115 GB/s and ~80 GB/s. `CounterRNG` reaches ~28 GB/s and
+~17 GB/s on the same CPU; use it when the same values are required across CPU and GPU backends.
+
+#### Algorithm
+
+`CounterRNG` uses `Philox` ([read more](https://www.thesalmons.org/john/random123/papers/random123sc11.pdf)),
+the only (and default) algorithm.
 
 #### Statistical testing and security
 
-- In this repository, `SplitMix64`, `Philox`, and `Threefry` have passed TestU01 BigCrush
+- In this repository, `Philox` (Philox4x32-10) has passed TestU01 BigCrush
 - These generators are not intended to be cryptographically secure
 
 #### Philox keying note
 
-AK uses `Philox2x32` internally, which has a single 32-bit Philox key word.
+AK's `Philox` is Random123's Philox4x32-10 (a 128-bit counter, a 64-bit key, and 128 random bits
+per block evaluation), evaluated by [PhiloxRNG.jl](https://github.com/medyan-dev/PhiloxRNG.jl).
 
-Users may pass any non-negative `Integer` seed with `seed <= typemax(UInt64)`; AK converts it to
-`UInt64` and derives the 32-bit Philox key using SplitMix. This wrapper choice is deliberate for
-ease of use and deterministic streams, not a change to the Philox round function itself.
+Users may pass any non-negative `Integer` seed with `seed <= typemax(UInt64)`; the seed is used
+directly as the 64-bit Philox key, so distinct seeds always give distinct streams. Block `b` uses
+the counter whose low 64 bits are `b`. Each block yields four 32-bit or two 64-bit outputs (or two
+or one Box-Muller pairs), and 32-bit outputs and normal samples of each precision use separate key
+domains (the seed XORed with fixed constants), so their different layouts never share random bits.
 
-Therefore, AK Philox streams are deterministic and high-quality, but are not guaranteed to be
-bit-for-bit identical to a raw Random123 Philox stream unless the same seed-to-key mapping and
-counter convention are used.
-
-#### Custom algorithms
-
-To define a custom counter RNG:
-- define an algorithm type `MyAlg <: AK.CounterRNGAlgorithm`
-- implement:
-  - `AK.rand_uint(seed::UInt64, alg::MyAlg, counter::UInt64, ::Type{UInt32})::UInt32`
-  - `AK.rand_uint(seed::UInt64, alg::MyAlg, counter::UInt64, ::Type{UInt64})::UInt64`
-
-Then use it via:
-- `AK.CounterRNG(seed; alg=MyAlg(), offset=...)`
-
-Both widths should be implemented so `AK.rand!` supports all integer and floating-point output
-types without fallback or error.
+Raw blocks are bit-identical to Random123 (PhiloxRNG.jl tests them against its known-answer
+vectors); the mapping of blocks to array elements is AK's own.
 
 #### Performance note
 
-`Philox` is the default because it is high-quality and very fast. `AK.rand!` has been measured at
-roughly memory-bound throughput (~390 GB/s) on an Nvidia GeForce RTX 5060, including slightly better
-performance than CURAND for large `CuArray{Float32}` fills and substantially faster `CuArray{Int32}`
-filling than native `CUDA.rand!` in the benchmarks used for this repository.
+`CounterRNG` fills are memory-bound on GPUs. On an Apple M5 Pro with 100M elements, `AK.rand!` and
+`AK.randn!` with `CounterRNG` match the throughput of Metal's own `Random.rand!` / `Random.randn!`
+(GPUArrays' RNG) within a few percent for `Float32`, `Int32`, `UInt8` and `Float16`, at the GPU's
+write bandwidth for 32-bit types. Without an explicit RNG, GPU fills use that backend
+implementation directly.
 
 Examples:
 ```julia
@@ -149,13 +170,13 @@ v2 = oneArray{Float32}(undef, 100)
 AK.rand!(rng, v1)
 AK.rand!(rng, v2)
 
-# Convenience: fresh auto-seeded RNG on each call
+# Convenience without an RNG: on GPU arrays this forwards to the backend's Random.rand!
 y = oneArray{Float32}(undef, 1024)
 AK.rand!(y)
 
 # Allocation form
 y_cpu_auto = AK.rand(1024)                            # CPU, Vector{Float64}
-y_one = AK.rand(oneAPIBackend(), Float32, 1024)       # fresh RNG, allocate + fill oneArray
+y_one = AK.rand(oneAPIBackend(), Float32, 1024)       # allocate oneArray, fill via oneAPI's Random.rand!
 y_cpu_typed = AK.rand(rng, Float16, 1024)             # CPU backend, explicit type, explicit RNG
 
 # Standard normal filling
@@ -164,14 +185,13 @@ AK.randn!(rng, z)
 
 # Standard normal allocation form
 z_cpu_auto = AK.randn(1024)                           # CPU, Vector{Float64}
-z_roc = AK.randn(ROCBackend(), 1024)                  # fresh RNG, allocate + fill ROCArray{Float32}
+z_roc = AK.randn(ROCBackend(), 1024)                  # allocate ROCArray{Float32}, fill via Random.randn!
 z_cpu_typed = AK.randn(rng, Float16, 1024)            # CPU backend, explicit type, explicit RNG
 ```
 
 ```@docs
 AcceleratedKernels.CounterRNG
-AcceleratedKernels.CounterRNGAlgorithm
-AcceleratedKernels.rand_uint
+AcceleratedKernels.StreamRNG
 AcceleratedKernels.reset!
 AcceleratedKernels.rand!
 AcceleratedKernels.rand

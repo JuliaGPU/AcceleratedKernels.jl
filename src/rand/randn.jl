@@ -2,6 +2,17 @@ const ALLOWED_RANDN_SCALARS = Union{
     Float16, Float32, Float64
 }
 
+
+#=
+Key domains: normal samples draw from their own independent streams, one per precision, by mixing a
+constant into the seed. The counter layouts differ (one counter per uniform in `rand!`, one per
+Float32 pair, two per Float64 pair), so without this, a mixed sequence of calls sharing one
+`CounterRNG` could make two different elements read the same random word. Constants are SHA-512
+initial hash values (nothing up the sleeve).
+=#
+const RANDN_DOMAIN_F32 = 0x3c6ef372fe94f82b
+const RANDN_DOMAIN_F64 = 0xa54ff53a5f1d36f1
+
 @inline function randn_pair(
     seed::UInt64,
     alg::CounterRNGAlgorithm,
@@ -13,42 +24,37 @@ const ALLOWED_RANDN_SCALARS = Union{
 end
 
 
-# Box-Muller transform from raw random bits: `u_radius` sets the radius, `u_angle` the angle.
-# `sqrt_llvm` skips the DomainError branch of `sqrt`; the argument is always non-negative here.
-@inline function _box_muller(
-    ::Type{T},
-    u_radius::UIntType,
-    u_angle::UIntType,
-)::Tuple{T, T} where {T <: Union{Float32, Float64}, UIntType <: Union{UInt32, UInt64}}
-    radius = Base.sqrt_llvm(T(-2) * _fast_log(T, u_radius))
-    stheta, ctheta = _fast_sincospi(T, u_angle)
-    return radius * ctheta, radius * stheta
-end
+#=
+Box-Muller via PhiloxRNG.jl's `boxmuller(F, u1, u2)`, which uses fast polynomial `log` and
+`sincospi` evaluated directly on the raw bits in the output precision (no libm calls and no Float64
+widening): `u1` sets the angle and `u2` the radius. Pairs below take `(u1, u2)` from consecutive
+draws, so for `Philox` they are exactly PhiloxRNG's `randn_f32` / `randn_f64` outputs.
+=#
 
-
-# One UInt64 draw per pair: the two 32-bit halves drive the radius and angle respectively
+# One UInt64 draw per pair, split into its two 32-bit halves
 @inline function randn_pair(
     seed::UInt64,
     alg::CounterRNGAlgorithm,
     pair_counter::UInt64,
     ::Type{Float32},
 )::Tuple{Float32, Float32}
-    u = rand_uint(seed, alg, pair_counter, UInt64)
-    return _box_muller(Float32, _u32_lo(u), _u32_hi(u))
+    u = rand_uint(xor(seed, RANDN_DOMAIN_F32), alg, pair_counter, UInt64)
+    return PhiloxRNG.boxmuller(Float32, _u32_lo(u), _u32_hi(u))
 end
 
 
-# Two UInt64 draws per pair, at counters `2 * pair_counter` (radius) and `2 * pair_counter + 1` (angle)
+# Two UInt64 draws per pair, at counters `2 * pair_counter` and `2 * pair_counter + 1`
 @inline function randn_pair(
     seed::UInt64,
     alg::CounterRNGAlgorithm,
     pair_counter::UInt64,
     ::Type{Float64},
 )::Tuple{Float64, Float64}
+    domain_seed = xor(seed, RANDN_DOMAIN_F64)
     c0 = pair_counter << 1
-    u_radius = rand_uint(seed, alg, c0, UInt64)
-    u_angle = rand_uint(seed, alg, c0 + UInt64(1), UInt64)
-    return _box_muller(Float64, u_radius, u_angle)
+    u1 = rand_uint(domain_seed, alg, c0, UInt64)
+    u2 = rand_uint(domain_seed, alg, c0 + UInt64(1), UInt64)
+    return PhiloxRNG.boxmuller(Float64, u1, u2)
 end
 
 
@@ -78,62 +84,41 @@ end
 end
 
 
-# `Val{ODD}` keeps offset parity in the type domain so each specialization (`ODD==0` / `ODD==1`)
-# can fold index bias and head handling at compile time.
-# - `Val{0}` => pair `i` writes at indices `(2i-1, 2i)` so bias is `-1`
-# - `Val{1}` => pair `i` writes at indices `(2i-2, 2i-1)` so bias is `-2`
-@inline _randn_i0_bias(::Val{0}) = -1
-@inline _randn_i0_bias(::Val{1}) = -2
+# Outputs per group in `randn!`: one Box-Muller pair by default
+@inline _randn_group_size(::CounterRNGAlgorithm, ::Type) = Val(2)
+@inline randn_group(seed::UInt64, alg::CounterRNGAlgorithm, group::UInt64, ::Type{T}) where {T} =
+    randn_pair(seed, alg, group, T)
 
 
-# Only the first pair at an odd offset has a `z0` that falls before `v[1]`
-@inline _randn_head_in_bounds(::Val{0}, i0) = true
-@inline _randn_head_in_bounds(::Val{1}, i0) = i0 >= 1
+# Philox: a Float64 pair is exactly one block; same values as the generic method, which reads the
+# block's two 64-bit halves through `rand_uint` at counters `2p` and `2p + 1`
+@inline function randn_pair(
+    seed::UInt64,
+    alg::Philox,
+    pair_counter::UInt64,
+    ::Type{Float64},
+)::Tuple{Float64, Float64}
+    return PhiloxRNG.randn_f64(pair_counter, UInt64(0), xor(seed, RANDN_DOMAIN_F64))
+end
 
 
-#=
-Fill `v` from the Box-Muller pairs overlapping the normal counters
-`[initial_offset, initial_offset + length(v))`, with one task/thread per pair.
-
-When the offset or end is odd, the first or last pair straddles the array bounds; the out-of-bounds
-half is computed and discarded, so `v[i]` depends only on its counter `initial_offset + i - 1`.
-This keeps head and tail handling inside the single parallel launch (no scalar writes).
-=#
-@inline function _randn_core!(
-    v::AbstractArray{T}, seed, alg, initial_offset,
-    backend, max_tasks, min_elems, prefer_threads, block_size,
-    ::Val{ODD},
-) where {T, ODD}
-
-    len = length(v)
-
-    # Pairs covering counters `[initial_offset, initial_offset + len)`
-    pair_start = initial_offset >> 1
-    pair_count = (len + ODD + 1) >> 1
-
-    # Capture `Val(ODD)` into the closure so parity handling stays compile-time inside the loop.
-    odd_val = Val(ODD)
-
-    foreachindex(
-        Base.OneTo(pair_count), backend;
-        max_tasks, min_elems, prefer_threads, block_size,
-    ) do i
-        pair_counter = pair_start + _counter_from_index(i)
-        z0, z1 = randn_pair(seed, alg, pair_counter, T)
-        i0 = (i << 1) + _randn_i0_bias(odd_val)
-
-        if 1 < i < pair_count
-            # Interior pairs always lie fully inside `v`; unconditional stores can be merged
-            @inbounds v[i0] = z0
-            @inbounds v[i0 + 1] = z1
-        else
-            # Boundary pairs may straddle either end of `v`
-            _randn_head_in_bounds(odd_val, i0) && (@inbounds v[i0] = z0)
-            i0 + 1 <= len && (@inbounds v[i0 + 1] = z1)
-        end
-    end
-
-    return v
+# Philox: one block holds two Float32 pairs, so fill four outputs per block evaluation
+@inline _randn_group_size(::Philox, ::Type{T}) where {T <: Union{Float16, Float32}} = Val(4)
+@inline function randn_group(
+    seed::UInt64,
+    alg::Philox,
+    group::UInt64,
+    ::Type{Float32},
+)::NTuple{4, Float32}
+    return PhiloxRNG.randn_f32(group, UInt64(0), xor(seed, RANDN_DOMAIN_F32))
+end
+@inline function randn_group(
+    seed::UInt64,
+    alg::Philox,
+    group::UInt64,
+    ::Type{Float16},
+)::NTuple{4, Float16}
+    return Base.map(Float16, randn_group(seed, alg, group, Float32))
 end
 
 
@@ -160,7 +145,10 @@ the raw random bits in the requested precision (`Float16` is computed in `Float3
 
 After filling `v`, `rng.offset` advances by `length(v)`.
 
-It can be called without an `rng`, in which case the default `CounterRNG` will be used.
+It can be called without an `rng`: on the CPU backend a fresh auto-seeded `StreamRNG()` is used,
+and on other backends this forwards to the array package's own `Random.randn!(v)` (GPUArrays' RNG
+for JuliaGPU backends), with the keyword settings unused. Pass a `CounterRNG` for values identical
+across backends.
 """
 function randn!(
     rng::CounterRNG,
@@ -183,16 +171,10 @@ function randn!(
     # Local isbits captures from mutable rng object.
     seed, alg, initial_offset = rng.seed, rng.alg, rng.offset
 
-    core_args = (
-        v, seed, alg, initial_offset, backend, max_tasks, min_elems, prefer_threads, block_size
+    _fill_groups!(
+        randn_group, seed, alg, v, initial_offset, _randn_group_size(alg, T),
+        backend, max_tasks, min_elems, prefer_threads, block_size,
     )
-
-    # Dispatch depending on required initial index bias
-    if iseven(initial_offset)
-        _randn_core!(core_args..., Val(0))
-    else
-        _randn_core!(core_args..., Val(1))
-    end
 
     rng.offset += UInt64(length(v))
 
@@ -200,12 +182,73 @@ function randn!(
 end
 
 
-randn!(v::AbstractArray, args...; kwargs...) = randn!(CounterRNG(), v, args...; kwargs...)
+"""
+    randn!(
+        rng::StreamRNG{Xoshiro256PP},
+        v::AbstractArray{T},
+        backend::Backend=get_backend(v);
+
+        # CPU settings
+        max_tasks::Int=Threads.nthreads(),
+        min_elems::Int=1,
+
+        # Unused, accepted for a uniform signature
+        prefer_threads::Bool=true,
+        block_size::Int=256,
+    ) where {T <: AbstractFloat}
+
+CPU backend only. `v[i]` (in linear indexing order) is a standard normal sample computed by the
+ziggurat method from the `i`th output of the Xoshiro256++ stream from `rng.state`, and
+`rng.state` advances by `length(v)` steps. Each sample consumes exactly one stream output, so the
+result is identical for any number of tasks, and consecutive fills match one combined fill.
+`Float16` and `Float32` samples are rounded from `Float64`.
+"""
+function randn!(
+    rng::StreamRNG{Xoshiro256PP},
+    v::AbstractArray{T},
+    backend::Backend=get_backend(v);
+
+    # CPU settings
+    max_tasks::Int=Threads.nthreads(),
+    min_elems::Int=1,
+
+    # Unused, accepted for a uniform signature
+    prefer_threads::Bool=true,
+    block_size::Int=256,
+) where T
+    @argcheck T <: ALLOWED_RANDN_SCALARS "Unsupported eltype $T. Supported: $(ALLOWED_RANDN_SCALARS)"
+    @argcheck backend == CPU_BACKEND "StreamRNG with Xoshiro256PP is only supported on CPU backend"
+
+    return _xoshiro_fill_stream!(
+        _ziggurat_normal_from_uint64, rng, v, Val(XOSHIRO_RANDN_LANES);
+        max_tasks, min_elems,
+    )
+end
+
+
+function randn!(
+    v::AbstractArray{T},
+    backend::Backend=get_backend(v);
+
+    # CPU settings
+    max_tasks::Int=Threads.nthreads(),
+    min_elems::Int=1,
+    prefer_threads::Bool=true,
+
+    # GPU settings
+    block_size::Int=256,
+) where T
+    @argcheck T <: ALLOWED_RANDN_SCALARS "Unsupported eltype $T. Supported: $(ALLOWED_RANDN_SCALARS)"
+    return _fill_default!(
+        randn!, Random.randn!, v, backend;
+        max_tasks, min_elems, prefer_threads, block_size,
+    )
+end
 
 
 """
     randn(
-        rng::CounterRNG,
+        rng::AbstractAKRNG,
         backend::Backend,
         ::Type{T},
         dims::Integer...;
@@ -223,12 +266,13 @@ Allocate an array of element type `T` on `backend` with shape `dims`, fill it in
 [`randn!`](@ref), and return it.
 
 Convenience overloads:
-- `rng` omitted: uses a fresh `CounterRNG()`.
+- `rng` omitted: allocates, then fills via [`randn!`](@ref) without an RNG (a fresh `StreamRNG()` on
+  CPU backend, the array package's `Random.randn!` otherwise).
 - `backend` omitted: defaults to `CPU_BACKEND`.
 - `T` omitted: defaults by backend (`Float64` on CPU backend, `Float32` otherwise).
 """
 function randn(
-    rng::CounterRNG,
+    rng::AbstractAKRNG,
     backend::Backend,
     ::Type{T},
     dims::Integer...;
@@ -249,14 +293,20 @@ function randn(
 end
 
 
-function randn(rng::CounterRNG, backend::Backend, dims::Integer...; kwargs...)
+function randn(rng::AbstractAKRNG, backend::Backend, dims::Integer...; kwargs...)
     DefaultScalarType = (backend == CPU_BACKEND) ? Float64 : Float32
     randn(rng, backend, DefaultScalarType, dims...; kwargs...)
 end
 
 
-randn(rng::CounterRNG, args...; kwargs...) = randn(rng, CPU_BACKEND, args...; kwargs...)
-randn(backend::Backend, args...; kwargs...) = randn(CounterRNG(), backend, args...; kwargs...)
+randn(rng::AbstractAKRNG, args...; kwargs...) = randn(rng, CPU_BACKEND, args...; kwargs...)
+function randn(backend::Backend, ::Type{T}, dims::Integer...; kwargs...) where T
+    @argcheck T <: ALLOWED_RANDN_SCALARS "Unsupported eltype $T. Supported: $(ALLOWED_RANDN_SCALARS)"
+    v = KernelAbstractions.allocate(backend, T, Base.map(Int, dims))
+    return randn!(v, backend; kwargs...)
+end
+randn(backend::Backend, dims::Integer...; kwargs...) =
+    randn(backend, (backend == CPU_BACKEND) ? Float64 : Float32, dims...; kwargs...)
 randn(::Type{T}, dims::Integer...; kwargs...) where {T} = randn(CPU_BACKEND, T, dims...; kwargs...)
 randn(dims::Integer...; kwargs...) = randn(CPU_BACKEND, dims...; kwargs...)
 randn(; kwargs...) = throw(ArgumentError("randn requires at least one dimension"))
