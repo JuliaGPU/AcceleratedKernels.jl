@@ -2,6 +2,11 @@ const ALLOWED_RANDN_SCALARS = Union{
     Float16, Float32, Float64
 }
 
+@inline function _check_randn_eltype(::Type{T}) where {T}
+    T <: ALLOWED_RANDN_SCALARS ||
+        throw(ArgumentError("Unsupported eltype $T. Supported: $(ALLOWED_RANDN_SCALARS)"))
+end
+
 
 #=
 Key domains: normal samples draw from their own independent streams, one per precision, by mixing a
@@ -124,47 +129,42 @@ end
 
 """
     randn!(
-        rng::CounterRNG,
-        v::AbstractArray{T},
-        backend::Backend=get_backend(v);
-
-        # CPU settings
+        [rng::AbstractAKRNG,]
+        v::AbstractArray{T};
+        backend::Union{Nothing, Backend}=nothing,
+        block_size::Int=256,
         max_tasks::Int=Threads.nthreads(),
         min_elems::Int=1,
-        prefer_threads::Bool=true,
-
-        # GPU settings
-        block_size::Int=256,
     ) where {T <: AbstractFloat}
 
-Fill `v` in-place with pseudo-random samples from a standard normal distribution.
+Fill `v` in-place with pseudo-random samples from a standard normal distribution, and return it.
+The backend is resolved from `v` unless given; `block_size` applies to kernels and `max_tasks` /
+`min_elems` to host threads.
 
-For `v[i]`, the normal stream counter is `rng.offset + UInt64(i - 1)` in linear indexing order.
-Values are generated using Box-Muller, with polynomial `log` and `sincospi` evaluated directly on
-the raw random bits in the requested precision (`Float16` is computed in `Float32`).
+- For [`CounterRNG`](@ref), the normal counter of `v[i]` is `rng.offset + UInt64(i - 1)` in linear
+  indexing order, and `rng.offset` advances by `length(v)`. Values are generated with Box-Muller
+  from PhiloxRNG.jl, with polynomial `log` and `sincospi` evaluated directly on the raw random bits
+  in the requested precision (`Float16` is computed in `Float32`).
+- For [`StreamRNG`](@ref) (host backend only), `v[i]` is computed by the ziggurat method from the
+  `i`th output of the Xoshiro256++ stream from `rng.state`, which advances by `length(v)` steps.
+  Each sample consumes exactly one stream output, so the result is identical for any number of
+  tasks. `Float16` and `Float32` samples are rounded from `Float64`.
+- Without `rng`: a fresh auto-seeded `StreamRNG()` on the host backend. On other backends this
+  forwards to the array package's own `Random.randn!(v)` (GPUArrays' RNG for JuliaGPU backends),
+  with the keyword settings unused; pass a `CounterRNG` for values identical across backends.
 
-After filling `v`, `rng.offset` advances by `length(v)`.
-
-It can be called without an `rng`: on the CPU backend a fresh auto-seeded `StreamRNG()` is used,
-and on other backends this forwards to the array package's own `Random.randn!(v)` (GPUArrays' RNG
-for JuliaGPU backends), with the keyword settings unused. Pass a `CounterRNG` for values identical
-across backends.
+In each case, consecutive fills match one fill of the combined length.
 """
 function randn!(
     rng::CounterRNG,
-    v::AbstractArray{T},
-    backend::Backend=get_backend(v);
-
-    # CPU settings
+    v::AbstractArray{T};
+    backend::Union{Nothing, Backend}=nothing,
+    block_size::Int=256,
     max_tasks::Int=Threads.nthreads(),
     min_elems::Int=1,
-    prefer_threads::Bool=true,
-
-    # GPU settings
-    block_size::Int=256,
 ) where T
-
-    @argcheck T <: ALLOWED_RANDN_SCALARS "Unsupported eltype $T. Supported: $(ALLOWED_RANDN_SCALARS)"
+    _check_randn_eltype(T)
+    backend = resolve_backend(backend, v)
 
     isempty(v) && return v
 
@@ -173,7 +173,7 @@ function randn!(
 
     _fill_groups!(
         randn_group, seed, alg, v, initial_offset, _randn_group_size(alg, T),
-        backend, max_tasks, min_elems, prefer_threads, block_size,
+        backend, block_size, max_tasks, min_elems,
     )
 
     rng.offset += UInt64(length(v))
@@ -182,42 +182,17 @@ function randn!(
 end
 
 
-"""
-    randn!(
-        rng::StreamRNG{Xoshiro256PP},
-        v::AbstractArray{T},
-        backend::Backend=get_backend(v);
-
-        # CPU settings
-        max_tasks::Int=Threads.nthreads(),
-        min_elems::Int=1,
-
-        # Unused, accepted for a uniform signature
-        prefer_threads::Bool=true,
-        block_size::Int=256,
-    ) where {T <: AbstractFloat}
-
-CPU backend only. `v[i]` (in linear indexing order) is a standard normal sample computed by the
-ziggurat method from the `i`th output of the Xoshiro256++ stream from `rng.state`, and
-`rng.state` advances by `length(v)` steps. Each sample consumes exactly one stream output, so the
-result is identical for any number of tasks, and consecutive fills match one combined fill.
-`Float16` and `Float32` samples are rounded from `Float64`.
-"""
 function randn!(
     rng::StreamRNG{Xoshiro256PP},
-    v::AbstractArray{T},
-    backend::Backend=get_backend(v);
-
-    # CPU settings
+    v::AbstractArray{T};
+    backend::Union{Nothing, Backend}=nothing,
+    block_size::Int=256,
     max_tasks::Int=Threads.nthreads(),
     min_elems::Int=1,
-
-    # Unused, accepted for a uniform signature
-    prefer_threads::Bool=true,
-    block_size::Int=256,
 ) where T
-    @argcheck T <: ALLOWED_RANDN_SCALARS "Unsupported eltype $T. Supported: $(ALLOWED_RANDN_SCALARS)"
-    @argcheck backend == CPU_BACKEND "StreamRNG with Xoshiro256PP is only supported on CPU backend"
+    _check_randn_eltype(T)
+    backend = resolve_backend(backend, v)
+    @argcheck runs_threads(backend) "StreamRNG is only supported on the host backend"
 
     return _xoshiro_fill_stream!(
         _ziggurat_normal_from_uint64, rng, v, Val(XOSHIRO_RANDN_LANES);
@@ -227,86 +202,81 @@ end
 
 
 function randn!(
-    v::AbstractArray{T},
-    backend::Backend=get_backend(v);
-
-    # CPU settings
+    v::AbstractArray{T};
+    backend::Union{Nothing, Backend}=nothing,
+    block_size::Int=256,
     max_tasks::Int=Threads.nthreads(),
     min_elems::Int=1,
-    prefer_threads::Bool=true,
-
-    # GPU settings
-    block_size::Int=256,
 ) where T
-    @argcheck T <: ALLOWED_RANDN_SCALARS "Unsupported eltype $T. Supported: $(ALLOWED_RANDN_SCALARS)"
+    _check_randn_eltype(T)
     return _fill_default!(
-        randn!, Random.randn!, v, backend;
-        max_tasks, min_elems, prefer_threads, block_size,
+        randn!, Random.randn!, v, resolve_backend(backend, v);
+        block_size, max_tasks, min_elems,
     )
 end
 
 
 """
     randn(
-        rng::AbstractAKRNG,
-        backend::Backend,
-        ::Type{T},
+        [rng::AbstractAKRNG,]
+        [::Type{T},]
         dims::Integer...;
-
-        # CPU settings
+        backend::Union{Nothing, Backend}=nothing,
+        block_size::Int=256,
         max_tasks::Int=Threads.nthreads(),
         min_elems::Int=1,
-        prefer_threads::Bool=true,
+    )
 
-        # GPU settings
-        block_size::Int=256,
-    ) where T
-
-Allocate an array of element type `T` on `backend` with shape `dims`, fill it in-place via
+Allocate an array of element type `T` and shape `dims` on `backend`, fill it in-place via
 [`randn!`](@ref), and return it.
 
-Convenience overloads:
-- `rng` omitted: allocates, then fills via [`randn!`](@ref) without an RNG (a fresh `StreamRNG()` on
-  CPU backend, the array package's `Random.randn!` otherwise).
-- `backend` omitted: defaults to `CPU_BACKEND`.
-- `T` omitted: defaults by backend (`Float64` on CPU backend, `Float32` otherwise).
+- `backend` omitted: the host backend.
+- `rng` omitted: fills via [`randn!`](@ref) without an RNG (a fresh `StreamRNG()` on the host
+  backend, the array package's `Random.randn!` otherwise).
+- `T` omitted: `Float64` on the host backend, `Float32` otherwise.
 """
 function randn(
     rng::AbstractAKRNG,
-    backend::Backend,
     ::Type{T},
     dims::Integer...;
-
-    # CPU settings
-    max_tasks::Int=Threads.nthreads(),
-    min_elems::Int=1,
-    prefer_threads::Bool=true,
-
-    # GPU settings
-    block_size::Int=256,
+    backend::Union{Nothing, Backend}=nothing,
+    kwargs...,
 ) where T
-    @argcheck T <: ALLOWED_RANDN_SCALARS "Unsupported eltype $T. Supported: $(ALLOWED_RANDN_SCALARS)"
-    return _allocate_and_fill_rand(
-        randn!, rng, backend, T, dims...;
-        max_tasks, min_elems, prefer_threads, block_size,
-    )
-end
-
-
-function randn(rng::AbstractAKRNG, backend::Backend, dims::Integer...; kwargs...)
-    DefaultScalarType = (backend == CPU_BACKEND) ? Float64 : Float32
-    randn(rng, backend, DefaultScalarType, dims...; kwargs...)
-end
-
-
-randn(rng::AbstractAKRNG, args...; kwargs...) = randn(rng, CPU_BACKEND, args...; kwargs...)
-function randn(backend::Backend, ::Type{T}, dims::Integer...; kwargs...) where T
-    @argcheck T <: ALLOWED_RANDN_SCALARS "Unsupported eltype $T. Supported: $(ALLOWED_RANDN_SCALARS)"
+    _check_randn_eltype(T)
+    backend = resolve_backend(backend)
     v = KernelAbstractions.allocate(backend, T, Base.map(Int, dims))
-    return randn!(v, backend; kwargs...)
+    return randn!(rng, v; backend, kwargs...)
 end
-randn(backend::Backend, dims::Integer...; kwargs...) =
-    randn(backend, (backend == CPU_BACKEND) ? Float64 : Float32, dims...; kwargs...)
-randn(::Type{T}, dims::Integer...; kwargs...) where {T} = randn(CPU_BACKEND, T, dims...; kwargs...)
-randn(dims::Integer...; kwargs...) = randn(CPU_BACKEND, dims...; kwargs...)
+
+
+function randn(
+    ::Type{T},
+    dims::Integer...;
+    backend::Union{Nothing, Backend}=nothing,
+    kwargs...,
+) where T
+    _check_randn_eltype(T)
+    backend = resolve_backend(backend)
+    v = KernelAbstractions.allocate(backend, T, Base.map(Int, dims))
+    return randn!(v; backend, kwargs...)
+end
+
+
+function randn(
+    rng::AbstractAKRNG,
+    dims::Integer...;
+    backend::Union{Nothing, Backend}=nothing,
+    kwargs...,
+)
+    backend = resolve_backend(backend)
+    return randn(rng, _default_rand_eltype(backend), dims...; backend, kwargs...)
+end
+
+
+function randn(dims::Integer...; backend::Union{Nothing, Backend}=nothing, kwargs...)
+    backend = resolve_backend(backend)
+    return randn(_default_rand_eltype(backend), dims...; backend, kwargs...)
+end
+
+
 randn(; kwargs...) = throw(ArgumentError("randn requires at least one dimension"))

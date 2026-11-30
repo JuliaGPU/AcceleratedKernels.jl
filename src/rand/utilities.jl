@@ -10,24 +10,23 @@
 
 
 #=
-Fill `v` without an explicit RNG. On the CPU backend this uses a fresh auto-seeded `StreamRNG` with
-AK's parallel fill. On other backends it forwards to the array package's own `Random` implementation
-(e.g. GPUArrays' Philox RNG for CUDA and Metal arrays), so AK does not duplicate the GPU `Random`
-front end; AK's keyword settings do not apply there. Pass an explicit `CounterRNG` for fills that
-are identical across backends.
+Fill `v` without an explicit RNG. On the host backend this uses a fresh auto-seeded `StreamRNG`
+with AK's threaded fill. On other backends it forwards to the array package's own `Random`
+implementation (e.g. GPUArrays' Philox RNG for CUDA and Metal arrays), so AK does not duplicate the
+GPU `Random` front end; AK's keyword settings do not apply there. Pass an explicit `CounterRNG` for
+fills that are identical across backends.
 =#
 @inline function _fill_default!(
     ak_fill!,
     random_fill!,
     v::AbstractArray,
     backend::Backend;
+    block_size::Int,
     max_tasks::Int,
     min_elems::Int,
-    prefer_threads::Bool,
-    block_size::Int,
 )
-    if backend == CPU_BACKEND
-        return ak_fill!(StreamRNG(), v, backend; max_tasks, min_elems, prefer_threads, block_size)
+    if runs_threads(backend)
+        return ak_fill!(StreamRNG(), v; backend, block_size, max_tasks, min_elems)
     else
         random_fill!(v)
         return v
@@ -35,35 +34,16 @@ are identical across backends.
 end
 
 
-# Shared allocation + fill helper for rand/randn convenience constructors.
-@inline function _allocate_and_fill_rand(
-    fill!,
-    rng::AbstractAKRNG,
-    backend::Backend,
-    ::Type{T},
-    dims::Integer...;
-
-    # CPU settings
-    max_tasks::Int=Threads.nthreads(),
-    min_elems::Int=1,
-    prefer_threads::Bool=true,
-
-    # GPU settings
-    block_size::Int=256,
-) where {T}
-    dims_int = Base.map(Int, dims)
-    v = KernelAbstractions.allocate(backend, T, dims_int)
-    fill!(rng, v, backend; max_tasks, min_elems, prefer_threads, block_size)
-    return v
-end
+# Element type of the allocating forms when none is given: `Float64` on the host, `Float32` on GPUs
+@inline _default_rand_eltype(backend::Backend) = runs_threads(backend) ? Float64 : Float32
 
 
 #=
 Fill `v` from groups of `G` consecutive outputs (e.g. one Philox block, or one Box-Muller pair),
-with one task/thread per group overlapping the counters `[initial_offset, initial_offset + length(v))`.
-`group_fn(seed, alg, g, T)` (e.g. `rand_group` or `randn_group`) returns the `G` outputs for counters
-`g * G` to `g * G + G - 1`. It is called directly rather than through a captured closure, which ran
-~1.5x slower on CPU.
+with one task/thread per group overlapping the counters
+`[initial_offset, initial_offset + length(v))`. `group_fn(seed, alg, g, T)` (e.g. `rand_group` or
+`randn_group`) returns the `G` outputs for counters `g * G` to `g * G + G - 1`. It is called
+directly rather than through a captured closure, which ran ~1.5x slower on CPU.
 
 When the offset or end is not a multiple of `G`, the first or last group straddles the array bounds;
 its out-of-bounds outputs are computed and discarded, so `v[i]` depends only on its counter
@@ -77,10 +57,9 @@ its out-of-bounds outputs are computed and discarded, so `v[i]` depends only on 
     initial_offset::UInt64,
     ::Val{G},
     backend::Backend,
+    block_size::Int,
     max_tasks::Int,
     min_elems::Int,
-    prefer_threads::Bool,
-    block_size::Int,
 ) where {F, T, G}
 
     len = length(v)
@@ -91,10 +70,7 @@ its out-of-bounds outputs are computed and discarded, so `v[i]` depends only on 
     group_start = initial_offset ÷ UInt64(G)
     group_count = cld(len + head, G)
 
-    foreachindex(
-        Base.OneTo(group_count), backend;
-        max_tasks, min_elems, prefer_threads, block_size,
-    ) do i
+    foreachindex(Base.OneTo(group_count); backend, block_size, max_tasks, min_elems) do i
         outs = group_fn(seed, alg, group_start + _counter_from_index(i), T)
         i0 = (i - 1) * G + 1 - head
 
@@ -136,8 +112,10 @@ end
 @inline _rand_scalar_from_uint(::Type{UInt16}, u::UInt32)::UInt16 = trunc(UInt16, u >> 16)
 @inline _rand_scalar_from_uint(::Type{UInt32}, u::UInt32)::UInt32 = u
 @inline _rand_scalar_from_uint(::Type{UInt64}, u::UInt64)::UInt64 = u
-@inline _rand_scalar_from_uint(::Type{Int8}, u::UInt32)::Int8 = reinterpret(Int8, trunc(UInt8, u >> 24))
-@inline _rand_scalar_from_uint(::Type{Int16}, u::UInt32)::Int16 = reinterpret(Int16, trunc(UInt16, u >> 16))
+@inline _rand_scalar_from_uint(::Type{Int8}, u::UInt32)::Int8 =
+    reinterpret(Int8, trunc(UInt8, u >> 24))
+@inline _rand_scalar_from_uint(::Type{Int16}, u::UInt32)::Int16 =
+    reinterpret(Int16, trunc(UInt16, u >> 16))
 @inline _rand_scalar_from_uint(::Type{Int32}, u::UInt32)::Int32 = reinterpret(Int32, u)
 @inline _rand_scalar_from_uint(::Type{Int64}, u::UInt64)::Int64 = reinterpret(Int64, u)
 @inline _rand_scalar_from_uint(::Type{Float16}, u::UInt32)::Float16 = uint32_to_unit_float16(u)

@@ -1,128 +1,120 @@
-function ispow2(x)
-    count_ones(x) == 1
+# Local memory that kernels with a tunable footprint may use: the minimum an OpenCL device must
+# provide (`CL_DEVICE_LOCAL_MEM_SIZE`, full profile), and Metal's threadgroup memory limit.
+const LOCAL_MEMORY_BUDGET = 32 * 1024
+
+# Bytes of local memory per element of type `T` (an isbits union adds a type tag per element)
+local_sizeof(::Type{T}) where {T} = Base.aligned_sizeof(T) + Base.isbitsunion(T)
+
+# The default of every `init` keyword: no initial value given. As in Base, this differs from
+# `init=nothing`, which is an explicit initial value.
+struct NoInit end
+
+@inline unval(::Val{V}) where {V} = V
+
+
+# The array that holds the memory behind `v`: `v` itself unless it wraps others, else the first of
+# the arrays it wraps that holds memory; `nothing` if there is none (a range, or a lazy array over
+# one)
+storage(v::Tuple) = storage_first(v...)
+function storage(v::AbstractArray)
+    backendless(v) && return nothing
+    p = parent(v)
+    p === v ? v : storage(p)
+end
+storage(_) = nothing
+storage_first() = nothing
+storage_first(x, xs...) = (s = storage(x); s === nothing ? storage_first(xs...) : s)
+
+# Whether `v` gets Base's `similar` fallback, a host `Array`, although it wraps the memory `s` of
+# another array type (a lazy array without a `similar` method of its own, for instance). Checked on
+# an empty result.
+similar_falls_back(v, s) =
+    s !== v && !(s isa Array) && similar(v, eltype(v), Base.map(zero, size(v))) isa Array
+
+# Whether results of operations on `v` are allocated on `backend` rather than with `similar(v)`:
+# where `v` holds no memory (a range, or a lazy array over one), or gets Base's fallback
+function allocates_on_backend(v)
+    s = storage(v)
+    s === nothing || similar_falls_back(v, s)
 end
 
-# Helper function to check whether the package cpu implementation of an algorithm should be used
-const CPU_BACKEND = get_backend([])
-@inline function use_gpu_algorithm(backend, prefer_threads)
-    return backend != CPU_BACKEND || !prefer_threads
+# An array for an operation's result
+similar_on(backend, v, ::Type{T}=eltype(v), dims=size(v)) where {T} =
+    allocates_on_backend(v) ? KernelAbstractions.allocate(backend, T, dims) : similar(v, T, dims)
+# A copy of `v`, likewise: its own `copy`, unless its results are allocated on `backend` (where
+# Base's copy would give a host `Array`)
+function copy_on(backend, v)
+    allocates_on_backend(v) && copies_by_kernel(backend, v) &&
+        return copyto_on!(similar_on(backend, v), v, backend)
+    backendless(v) ? copyto!(similar_on(backend, v), collect(v)) : copy(v)
+end
+# A copy of `v` in host memory
+host_array(backend, v) = copies_by_kernel(backend, v) ?
+    Array(copyto_on!(KernelAbstractions.allocate(backend, eltype(v), size(v)), v, backend)) :
+    Array(v)
+
+# Whether copies of `v` on `backend` use a kernel. Its own arrays, Base's wrappers of arrays in
+# host memory and GPUArrays' wrappers of its arrays are copied by Base or GPUArrays, backendless
+# arrays after collecting them on the host, and everything on the host backend. Base's copies of
+# other wrappers index device memory element by element on the host, and lazy arrays over ranges
+# may read device arrays their function captures.
+function copies_by_kernel(backend, v)
+    (runs_threads(backend) || backendless(v) || parent(v) === v || v isa AnyGPUArray) &&
+        return false
+    !(storage(v) isa Union{Array, BitArray})
 end
 
-"""
-    struct TypeWrap{T} end
-    TypeWrap(T) = TypeWrap{T}()
-    Base.:*(x::Number, ::TypeWrap{T}) where T = T(x)
+# The destination of an operation (`what`, for the messages) that writes the elements of `src`
+# to `dst`: `src` itself where the operation runs in place, else an array that does not overlap
+# it, with the same `shape` (`axes`, `size` or `length`)
+function check_dst(dst, src, what; shape=axes, in_place::Bool=true)
+    in_place && dst === src && return nothing
+    Base.mightalias(dst, src) && throw(ArgumentError(in_place ?
+        "the destination of $what must be its source or not overlap it" :
+        "the destination of $what must not overlap its source"))
+    shape(dst) == shape(src) || throw(DimensionMismatch(
+        "the destination of $what must have the source's $shape $(shape(src)), got $(shape(dst))"))
+    nothing
+end
 
-Allow type conversion via multiplication, like `5i32` for `5 * i32` where `i32` is a `TypeWrap`.
+# `A` with axes starting at 1, as the kernels and threaded loops index it, for an `A` whose axes
+# start elsewhere (an `OffsetArray`, for instance), and likewise the arrays of a `Broadcasted`
+# object. The operations pass these on, and keep `A` for their checks.
+one_based(A::AbstractArray) = Base.has_offset_axes(A) ? one_based_view(A) : A
+function one_based(bc::Base.Broadcast.Broadcasted)
+    Base.has_offset_axes(bc) || return bc
+    args = Base.map(one_based, bc.args)
+    # (keeping the shape of explicit axes, which may be larger than the arguments')
+    return Base.Broadcast.Broadcasted(bc.f, args, Base.map(ax -> Base.OneTo(length(ax)), axes(bc)))
+end
+one_based(x) = x
+# (a reshape keeps the linear indexing of an array of several dimensions, which starts at 1, and
+# `OffsetArrays` makes it the parent array; Base does not reshape vectors with offset axes)
+one_based_view(A::AbstractVector) = @view A[begin:end]
+one_based_view(A::AbstractArray) = reshape(A, size(A))
 
-# Examples
-```julia
-import AcceleratedKernels as AK
-u32 = AK.TypeWrap{UInt32}
-println(typeof(5u32))
+# Whether `A` is a view `one_based` made. Base's `copyto!` and `fill!` index those element by
+# element on the host, which GPU arrays disallow, so `copyto_on!` and `fill_on!` use a kernel.
+has_offset_parent(A) =
+    A isa Union{SubArray, Base.ReshapedArray} && Base.has_offset_axes(parent(A))
 
-# output
-UInt32
-```
-
-This is used e.g. to set integer literals inside kernels as u16 to ensure no indices are promoted
-beyond the index base type.
-
-For example, Metal uses `UInt32` indices, but if it is mixed with a Julia integer literal (`Int64`
-by default) like in `src[ithread + 1]`, we incur a type cast to `Int64`. Instead, we can use
-`src[ithread + 1u16]` or `src[ithread + 0x1]` to ensure the index is `UInt32` and avoid the cast;
-as the integer literal `1u16` has a shorter type than `ithread`, it is automatically promoted (at
-compile time) to the `ithread` type, whether `ithread` is signed or unsigned as per the backend.
-
-```julia
-# Defaults defined
-1u8, 2u16, 3u32, 4u64
-5i8, 6i16, 7i32, 8i64
-```
-"""
-struct TypeWrap{T} end
-TypeWrap(T) = TypeWrap{T}()
-Base.:*(x::Number, ::TypeWrap{T}) where T = T(x)
-
-const u8 = TypeWrap(UInt8)
-const u16 = TypeWrap(UInt16)
-const u32 = TypeWrap(UInt32)
-const u64 = TypeWrap(UInt64)
-
-const i8 = TypeWrap(Int8)
-const i16 = TypeWrap(Int16)
-const i32 = TypeWrap(Int32)
-const i64 = TypeWrap(Int64)
-
-
-module DocHelpers
-    export readme_section
-
-    # Helper function to extract a section from the README
-    # May transition from GitHub README to docs
-    using Markdown
-    const README = read(joinpath(@__DIR__, "..", "README.md"), String)
-
-    function section_level(s)
-        count = 0
-        for c in strip(s)
-            if c == '#'
-                count += 1
-            else
-                break
-            end
-        end
-        return count
+# `copyto!(dst, src)` of arrays of the same size
+function copyto_on!(dst, src, backend)
+    has_offset_parent(dst) || has_offset_parent(src) || copies_by_kernel(backend, src) ||
+        return copyto!(dst, backendless(src) ? collect(src) : src)
+    d0, s0 = firstindex(dst), firstindex(src)
+    max_tasks = one_task(Threads.nthreads(), dst)
+    foreachindex_on(Base.OneTo(length(dst)), backend; max_tasks) do i
+        @inbounds dst[d0 + i - 1] = src[s0 + i - 1]
     end
+    return dst
+end
 
-    function readme_section(target_header::String)
-        if !startswith(strip(target_header), "#")
-            throw(ArgumentError("target_header must start with a #"))
-        end
-
-        header_level = section_level(target_header)
-
-        # Split the README into lines for processing
-        lines = split(README, '\n')
-
-        inside_code_block = false
-        capturing = false
-        captured_istart = 1
-        captured_iend = 1
-
-        for i in axes(lines, 1)
-            line = strip(lines[i])
-
-            # Check for the start or end of a code block
-            if startswith(line, "```")
-                inside_code_block = !inside_code_block
-                continue
-            end
-
-            if !inside_code_block
-                # Check if the current line is the target header
-                if !capturing && line == target_header
-                    capturing = true
-                    captured_istart = i + 1
-                    continue  # Skip adding the header itself
-                end
-
-                # If capturing, check for the next header of same or higher level to stop
-                if capturing && startswith(line, "#")
-                    current_level = section_level(line)
-                    if current_level <= header_level
-                        captured_iend = i - 1
-                        break  # Stop capturing as we've reached the next section
-                    end
-                end
-            end
-        end
-
-        if !capturing
-            throw(ArgumentError("Could not find section $target_header in README"))
-        end
-
-        # Join the captured lines back into a single string
-        return Markdown.parse(join(lines[captured_istart:captured_iend], '\n'))
+function fill_on!(A, x, backend)
+    has_offset_parent(A) || return fill!(A, x)
+    max_tasks = one_task(Threads.nthreads(), A)
+    foreachindex_on(Base.OneTo(length(A)), backend; max_tasks) do i
+        @inbounds A[i] = x
     end
+    return A
 end

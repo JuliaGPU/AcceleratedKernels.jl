@@ -1,15 +1,18 @@
 import AcceleratedKernels as AK
 
 
+# `:philox` tests the backend-agnostic `CounterRNG` (Philox4x32-10), `:xoshiro` the CPU default
+# `StreamRNG` (Xoshiro256++). In both, `offset` skips that many outputs from the start of the stream.
 function make_rng(seed::Integer, alg::Symbol; offset::Integer=0)
     if alg === :philox
         return AK.CounterRNG(seed; alg=AK.Philox(), offset=offset)
-    elseif alg === :threefry
-        return AK.CounterRNG(seed; alg=AK.Threefry(), offset=offset)
-    elseif alg === :splitmix64
-        return AK.CounterRNG(seed; alg=AK.SplitMix64(), offset=offset)
+    elseif alg === :xoshiro
+        rng = AK.StreamRNG(seed)
+        # StreamRNG has no offset field; jump the stream state ahead instead (internal helper)
+        rng.state = AK._xoshiro_jump(rng.state, UInt64(offset))
+        return rng
     end
-    throw(ArgumentError("alg must be :philox, :threefry, or :splitmix64; got $alg"))
+    throw(ArgumentError("alg must be :philox or :xoshiro; got $alg"))
 end
 
 

@@ -1,4 +1,5 @@
-# Ziggurat method for standard normal variates (Marsaglia and Tsang, https://www.jstatsoft.org/v05/i08/).
+# Ziggurat method for standard normal variates
+# (Marsaglia and Tsang, https://www.jstatsoft.org/v05/i08/).
 # Algorithm and tables taken from julia's Random stdlib (normal.jl), copied rather than referenced
 # because they are internal to Random.
 # License is MIT: https://julialang.org/license

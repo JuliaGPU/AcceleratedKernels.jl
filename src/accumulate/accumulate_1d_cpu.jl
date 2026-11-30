@@ -1,65 +1,49 @@
 function accumulate_1d_cpu!(
-    op, v::AbstractArray, backend::Backend, alg;
+    op, v::AbstractArray, backend::Backend, alg::CPUThreads.Partitioned;
     init,
-    neutral,
+    seed,
     inclusive::Bool,
-
-    # CPU settings
-    max_tasks::Int,
-    min_elems::Int,
-
-    # GPU settings - not used
-    block_size::Int,
-    temp::Union{Nothing, AbstractArray},
-    temp_flags::Union{Nothing, AbstractArray},
 )
-    # Trivial case
-    if length(v) == 0
+    # For exclusive accumulation, each task section / chunk must have at least 2 elements to be
+    # correct (otherwise we have to include more complicated logic in the threaded code); the
+    # resolution checks `min_elems`
+    max_tasks, min_elems = alg.max_tasks, alg.min_elems
+
+    start = scan_start(v, init, seed)
+    _, op = seeded_ops(PartialInputs(), op, seed)
+
+    if task_count(length(v), max_tasks, min_elems) == 1
+        @inbounds serial_scan!(op, v, v, identity, identity, eachindex(v), start, seed,
+                               inclusive)
         return v
     end
 
-    # Sanity checks - for exclusive accumulation, each task section / chunk must have at least 2
-    # elements to be correct (otherwise we have to include more complicated logic in the threaded
-    # code); it makes no sense to have each task accumulate only 1 element anyways
-    @argcheck min_elems >= 2
-
-    # First accumulate chunks independently
+    # Scan each task's section with the requested inclusivity, seeding only the first one with
+    # `start`, and save each section's total
     tp = TaskPartitioner(length(v), max_tasks, min_elems)
-    if tp.num_tasks == 1
-        return _accumulate_1d_cpu_section!(op, v; init, inclusive)
-    end
-
-    # Save each task's final accumulated value
-    shared = Vector{eltype(v)}(undef, tp.num_tasks)
+    shared = Vector{typeof(seed)}(undef, tp.num_tasks)
     itask_partition(tp) do itask, irange
-        @inbounds begin
-            if itask == 1
-                _accumulate_1d_cpu_section!(
-                    op, @view(v[irange]);
-                    init, inclusive,
-                )
-            else
-                # Later sections should always be inclusively accumulated
-                _accumulate_1d_cpu_section!(
-                    op, @view(v[irange]);
-                    init=neutral,
-                    inclusive=true,
-                )
-            end
-            shared[itask] = v[irange.stop]
-        end
+        shared[itask] = @inbounds serial_scan!(op, v, v, identity, identity, irange,
+                                               itask == 1 ? start : seed, seed, inclusive)
     end
 
-    # Now accumulate the final values of each task; the number of tasks is small enough (even for
-    # 144-thread HPC nodes) that there is no need to do decoupled lookbacks
-    _accumulate_1d_cpu_section!(op, shared; init=neutral, inclusive=true)
+    # Scan the tasks' totals serially: there are few tasks, even on 144-thread HPC nodes
+    @inbounds serial_scan!(op, shared, shared, identity, identity, eachindex(shared), seed, seed,
+                           true)
 
-    # Now add the final values of each task, except the first one
+    # Combine each element after the first task's with the total of the tasks before it, on the
+    # left. An exclusive section starts from `seed`, which may be an unset `Optional` that cannot
+    # be stored: its first element is the running total itself.
     itask_partition(tp) do itask, irange
         @inbounds begin
             if itask != 1
+                carry = shared[itask - 1]
                 for i in irange
-                    v[i] = op(v[i], shared[itask - 1])
+                    v[i] = if !inclusive && i == first(irange)
+                        lower(eltype(v), carry)
+                    else
+                        lower(eltype(v), op(carry, lift(seed, v[i])))
+                    end
                 end
             end
         end
@@ -68,21 +52,3 @@ function accumulate_1d_cpu!(
     return v
 end
 
-
-function _accumulate_1d_cpu_section!(op, v; init, inclusive)
-    @inbounds begin
-        if inclusive
-            running = init
-            for i in eachindex(v)
-                running = op(running, v[i])
-                v[i] = running
-            end
-        else
-            running = init
-            for i in eachindex(v)
-                v[i], running = running, op(running, v[i])
-            end
-        end
-    end
-    return v
-end

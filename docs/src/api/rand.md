@@ -46,27 +46,30 @@ unused.
 Examples:
 - `AK.rand!(v)`
 - `AK.randn!(v)`
-- `AK.rand(backend, args...)`
-- `AK.randn(backend, args...)`
+- `AK.rand(dims...; backend)`
+- `AK.randn(dims...; backend)`
 
 These do **not** continue a shared stream across calls unless you pass the same explicit RNG.
 
 #### Allocation forms
 
 Canonical forms:
-- `AK.rand(rng, backend, T, dims...)`
-- `AK.randn(rng, backend, T, dims...)`
+- `AK.rand(rng, T, dims...; backend)`
+- `AK.randn(rng, T, dims...; backend)`
 
 Shared defaults:
 - omit `rng` -> fresh `StreamRNG()` on the CPU backend, the array package's `Random` fill otherwise
-- omit `backend` -> CPU backend
+- omit `backend` -> the host (CPU) backend
 - omit `T` -> `Float64` on CPU backend, `Float32` otherwise
 
 Common shorthands include:
 - `AK.rand(dims...)`
 - `AK.rand(T, dims...)`
-- `AK.rand(backend, dims...)`
+- `AK.rand(dims...; backend)`
 - and the corresponding `AK.randn(...)` variants
+
+Like AK's other operations, all forms also accept `block_size` (kernels) and `max_tasks` /
+`min_elems` (host threads) keywords.
 
 For explicit `rng`, both `AK.rand` and `AK.randn` advance the stream by the number of generated
 elements, i.e. `prod(dims)`.
@@ -176,7 +179,7 @@ AK.rand!(y)
 
 # Allocation form
 y_cpu_auto = AK.rand(1024)                            # CPU, Vector{Float64}
-y_one = AK.rand(oneAPIBackend(), Float32, 1024)       # allocate oneArray, fill via oneAPI's Random.rand!
+y_one = AK.rand(Float32, 1024; backend=oneAPIBackend())  # allocate oneArray, fill via oneAPI's Random.rand!
 y_cpu_typed = AK.rand(rng, Float16, 1024)             # CPU backend, explicit type, explicit RNG
 
 # Standard normal filling
@@ -185,7 +188,7 @@ AK.randn!(rng, z)
 
 # Standard normal allocation form
 z_cpu_auto = AK.randn(1024)                           # CPU, Vector{Float64}
-z_roc = AK.randn(ROCBackend(), 1024)                  # allocate ROCArray{Float32}, fill via Random.randn!
+z_roc = AK.randn(1024; backend=ROCBackend())          # allocate ROCArray{Float32}, fill via Random.randn!
 z_cpu_typed = AK.randn(rng, Float16, 1024)            # CPU backend, explicit type, explicit RNG
 ```
 

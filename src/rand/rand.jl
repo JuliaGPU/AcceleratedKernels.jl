@@ -5,6 +5,11 @@ const ALLOWED_RAND_SCALARS = Union{
     Bool
 }
 
+@inline function _check_rand_eltype(::Type{T}) where {T}
+    T <: ALLOWED_RAND_SCALARS ||
+        throw(ArgumentError("Unsupported eltype $T. Supported: $(ALLOWED_RAND_SCALARS)"))
+end
+
 
 """
     AbstractAKRNG
@@ -70,7 +75,10 @@ function StreamRNG(
 end
 
 
-function StreamRNG(; alg::StreamRNGAlgorithm=Xoshiro256PP(), state::Union{Nothing, StreamRNGState}=nothing)
+function StreamRNG(;
+    alg::StreamRNGAlgorithm=Xoshiro256PP(),
+    state::Union{Nothing, StreamRNGState}=nothing,
+)
     return StreamRNG(Base.rand(UInt64); alg, state)
 end
 
@@ -165,31 +173,25 @@ include("randn.jl")
 
 """
     rand!(
-        rng::AbstractAKRNG,
-        v::AbstractArray{T},
-        backend::Backend=get_backend(v);
-
-        # CPU settings
+        [rng::AbstractAKRNG,]
+        v::AbstractArray{T};
+        backend::Union{Nothing, Backend}=nothing,
+        block_size::Int=256,
         max_tasks::Int=Threads.nthreads(),
         min_elems::Int=1,
-
-        # Implementation choice
-        prefer_threads::Bool=true,
-
-        # GPU settings
-        block_size::Int=256,
     )
 
-Fill `v` in-place with pseudo-random values using `rng`.
+Fill `v` in-place with pseudo-random values, and return it. The backend is resolved from `v`
+unless given; `block_size` applies to kernels and `max_tasks` / `min_elems` to host threads.
 
-- For [`CounterRNG`](@ref), each `v[i]` uses counter
-  `rng.offset + UInt64(i - 1)` in linear indexing order, and `rng.offset` advances by `length(v)`.
-- For [`StreamRNG`](@ref) with `Xoshiro256PP` (CPU backend only), `v[i]` is the `i`th output of the
-  Xoshiro256++ stream from `rng.state` in linear indexing order, and `rng.state` advances by
-  `length(v)` steps. Each value is converted exactly as Base's scalar `rand(::Xoshiro, T)`, so the
-  result equals a sequential loop over a `Random.Xoshiro` with the same state, regardless of the
-  number of tasks used.
-- Without `rng`: a fresh auto-seeded `StreamRNG()` on the CPU backend. On other backends this
+- For [`CounterRNG`](@ref), each `v[i]` uses counter `rng.offset + UInt64(i - 1)` in linear
+  indexing order, and `rng.offset` advances by `length(v)`. Values depend only on the seed and the
+  counter, so they are identical on every backend and for any launch configuration.
+- For [`StreamRNG`](@ref) (host backend only), `v[i]` is the `i`th output of the Xoshiro256++
+  stream from `rng.state` in linear indexing order, and `rng.state` advances by `length(v)` steps.
+  Each value is converted exactly as Base's scalar `rand(::Xoshiro, T)`, so the result equals a
+  sequential loop over a `Random.Xoshiro` with the same state, regardless of the number of tasks.
+- Without `rng`: a fresh auto-seeded `StreamRNG()` on the host backend. On other backends this
   forwards to the array package's own `Random.rand!(v)` (GPUArrays' RNG for JuliaGPU backends), and
   the keyword settings are unused; pass a `CounterRNG` for values identical across backends.
 
@@ -205,22 +207,17 @@ Semantics for [`CounterRNG`](@ref):
 - Floats: mantissa-based conversion from `UInt32`/`UInt64` into `[0, 1)`, uniform over the
   produced mantissa grid (not over all representable floats).
 - Bool: `true` if the raw `UInt` draw is odd (`isodd(u)`), otherwise `false`.
-
 """
 function rand!(
     rng::AbstractAKRNG,
-    v::AbstractArray{T},
-    backend::Backend=get_backend(v);
-
-    # CPU settings
+    v::AbstractArray{T};
+    backend::Union{Nothing, Backend}=nothing,
+    block_size::Int=256,
     max_tasks::Int=Threads.nthreads(),
     min_elems::Int=1,
-    prefer_threads::Bool=true,
-
-    # GPU settings
-    block_size::Int=256,
 ) where T
-    @argcheck T <: ALLOWED_RAND_SCALARS "Unsupported eltype $T. Supported: $(ALLOWED_RAND_SCALARS)"
+    _check_rand_eltype(T)
+    backend = resolve_backend(backend, v)
 
     if rng isa CounterRNG
         crng = rng::CounterRNG
@@ -231,7 +228,7 @@ function rand!(
         # One block evaluation per group of elements
         _fill_groups!(
             rand_group, seed, alg, v, initial_offset, _rand_group_size(alg, T),
-            backend, max_tasks, min_elems, prefer_threads, block_size,
+            backend, block_size, max_tasks, min_elems,
         )
 
         crng.offset += UInt64(length(v))
@@ -240,19 +237,13 @@ function rand!(
 
     if rng isa StreamRNG{Xoshiro256PP}
         srng = rng::StreamRNG{Xoshiro256PP}
-        @argcheck backend == CPU_BACKEND "StreamRNG with Xoshiro256PP is only supported on CPU backend"
+        @argcheck runs_threads(backend) "StreamRNG is only supported on the host backend"
 
         _xoshiro_fill_stream!(
             _xoshiro_scalar_from_uint64, srng, v, Val(XOSHIRO_RAND_LANES);
             max_tasks, min_elems,
         )
         return v
-    end
-
-    if rng isa StreamRNG
-        throw(ArgumentError(
-            "No rand! implementation for StreamRNG algorithm $(typeof(rng.alg)) on backend $(backend)"
-        ))
     end
 
     throw(ArgumentError(
@@ -262,88 +253,81 @@ end
 
 
 function rand!(
-    v::AbstractArray{T},
-    backend::Backend=get_backend(v);
-
-    # CPU settings
+    v::AbstractArray{T};
+    backend::Union{Nothing, Backend}=nothing,
+    block_size::Int=256,
     max_tasks::Int=Threads.nthreads(),
     min_elems::Int=1,
-    prefer_threads::Bool=true,
-
-    # GPU settings
-    block_size::Int=256,
 ) where T
-    @argcheck T <: ALLOWED_RAND_SCALARS "Unsupported eltype $T. Supported: $(ALLOWED_RAND_SCALARS)"
+    _check_rand_eltype(T)
     return _fill_default!(
-        rand!, Random.rand!, v, backend;
-        max_tasks, min_elems, prefer_threads, block_size,
+        rand!, Random.rand!, v, resolve_backend(backend, v);
+        block_size, max_tasks, min_elems,
     )
 end
 
 
 """
     rand(
-        rng::AbstractAKRNG,
-        backend::Backend,
-        ::Type{T},
+        [rng::AbstractAKRNG,]
+        [::Type{T},]
         dims::Integer...;
-
-        # CPU settings
+        backend::Union{Nothing, Backend}=nothing,
+        block_size::Int=256,
         max_tasks::Int=Threads.nthreads(),
         min_elems::Int=1,
-        prefer_threads::Bool=true,
+    )
 
-        # GPU settings
-        block_size::Int=256,
-    ) where T
-
-Allocate an array of element type `T` on `backend` with shape `dims`, fill it in-place via
+Allocate an array of element type `T` and shape `dims` on `backend`, fill it in-place via
 [`rand!`](@ref), and return it.
 
-Convenience overloads:
-- `rng` omitted: allocates, then fills via [`rand!`](@ref) without an RNG (a fresh `StreamRNG()` on
-  CPU backend, the array package's `Random.rand!` otherwise).
-- `backend` omitted: defaults to `CPU_BACKEND`.
-- `T` omitted: defaults by backend (`Float64` on CPU backend, `Float32` otherwise).
+- `backend` omitted: the host backend.
+- `rng` omitted: fills via [`rand!`](@ref) without an RNG (a fresh `StreamRNG()` on the host
+  backend, the array package's `Random.rand!` otherwise).
+- `T` omitted: `Float64` on the host backend, `Float32` otherwise.
 """
 function rand(
     rng::AbstractAKRNG,
-    backend::Backend,
     ::Type{T},
     dims::Integer...;
-
-    # CPU settings
-    max_tasks::Int=Threads.nthreads(),
-    min_elems::Int=1,
-    prefer_threads::Bool=true,
-
-    # GPU settings
-    block_size::Int=256,
+    backend::Union{Nothing, Backend}=nothing,
+    kwargs...,
 ) where T
-    @argcheck T <: ALLOWED_RAND_SCALARS "Unsupported eltype $T. Supported: $(ALLOWED_RAND_SCALARS)"
-    return _allocate_and_fill_rand(
-        rand!, rng, backend, T, dims...;
-        max_tasks, min_elems, prefer_threads, block_size,
-    )
-end
-
-
-function rand(rng::AbstractAKRNG, backend::Backend, dims::Integer...; kwargs...)
-    DefaultScalarType = (backend == CPU_BACKEND) ? Float64 : Float32
-    rand(rng, backend, DefaultScalarType, dims...; kwargs...)
-end
-
-
-rand(rng::AbstractAKRNG, args...; kwargs...) = rand(rng, CPU_BACKEND, args...; kwargs...)
-function rand(backend::Backend, ::Type{T}, dims::Integer...; kwargs...) where T
-    @argcheck T <: ALLOWED_RAND_SCALARS "Unsupported eltype $T. Supported: $(ALLOWED_RAND_SCALARS)"
+    _check_rand_eltype(T)
+    backend = resolve_backend(backend)
     v = KernelAbstractions.allocate(backend, T, Base.map(Int, dims))
-    return rand!(v, backend; kwargs...)
+    return rand!(rng, v; backend, kwargs...)
 end
-rand(backend::Backend, dims::Integer...; kwargs...) =
-    rand(backend, (backend == CPU_BACKEND) ? Float64 : Float32, dims...; kwargs...)
-rand(::Type{T}, dims::Integer...; kwargs...) where {T} = rand(CPU_BACKEND, T, dims...; kwargs...)
-rand(dims::Integer...; kwargs...) = rand(CPU_BACKEND, dims...; kwargs...)
+
+
+function rand(
+    ::Type{T},
+    dims::Integer...;
+    backend::Union{Nothing, Backend}=nothing,
+    kwargs...,
+) where T
+    _check_rand_eltype(T)
+    backend = resolve_backend(backend)
+    v = KernelAbstractions.allocate(backend, T, Base.map(Int, dims))
+    return rand!(v; backend, kwargs...)
+end
+
+
+function rand(
+    rng::AbstractAKRNG,
+    dims::Integer...;
+    backend::Union{Nothing, Backend}=nothing,
+    kwargs...,
+)
+    backend = resolve_backend(backend)
+    return rand(rng, _default_rand_eltype(backend), dims...; backend, kwargs...)
+end
+
+
+function rand(dims::Integer...; backend::Union{Nothing, Backend}=nothing, kwargs...)
+    backend = resolve_backend(backend)
+    return rand(_default_rand_eltype(backend), dims...; backend, kwargs...)
+end
+
+
 rand(; kwargs...) = throw(ArgumentError("rand requires at least one dimension"))
-
-

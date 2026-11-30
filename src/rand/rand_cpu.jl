@@ -15,11 +15,13 @@ const XOSHIRO_STATE_BITS = 256
 const XOSHIRO_JUMP_BITS = 64
 
 # Below this many elements per task, spawning and jumping costs more than it saves. Results do not
-# depend on the task count, so raising the user's `min_elems` to this floor is purely a speed choice.
+# depend on the task count, so raising the user's `min_elems` to this floor is purely a speed
+# choice.
 const XOSHIRO_MIN_ELEMS_PER_TASK = 8192
 
 # Within a task, the number of stream segments advanced in lockstep (tuned separately for uniform
-# and normal output), and the shortest range worth splitting into lanes (each extra lane costs a jump)
+# and normal output), and the shortest range worth splitting into lanes (each extra lane costs a
+# jump)
 const XOSHIRO_RAND_LANES = 4
 const XOSHIRO_RANDN_LANES = 2
 const XOSHIRO_MIN_ELEMS_LANES = 256
