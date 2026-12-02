@@ -34,6 +34,8 @@ import Adapt
 using GPUArraysCore: AnyGPUArray, @allowscalar, neutral_element
 using KernelAbstractions
 using KernelAbstractions: @context
+import PhiloxRNG
+import Random
 # Sub-group operations, with KernelAbstractions 0.10
 @static if isdefined(KernelAbstractions, :KernelInterface)
     const KI = KernelAbstractions.KernelInterface
@@ -62,6 +64,7 @@ include("accumulate/accumulate.jl")
 include("findall.jl")
 include("reverse.jl")
 include("predicates.jl")
+include("rand/rand.jl")
 
 
 end     # module AcceleratedKernels

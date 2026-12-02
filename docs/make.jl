@@ -29,6 +29,7 @@ makedocs(;
             "Algorithms and Backends" => "api/algorithms.md",
             "General Loops" => "api/foreachindex.md",
             "Map" => "api/map.md",
+            "Random Number Generation" => "api/rand.md",
             "Sorting" => "api/sort.md",
             "Selection" => "api/select.md",
             "Reduce" => "api/reduce.md",
