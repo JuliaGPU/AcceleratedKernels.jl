@@ -848,3 +848,22 @@ end
     end
 end
 end
+
+
+# ArrayLayouts.jl defines `strides` for adjoints of complex numbers, whose elements are the
+# conjugates of the values in memory, unlike those of the other strided sources
+@testset "reduce: complex adjoints with strides" begin
+    ch = ComplexF32.(complex.(reshape(1:12, 3, 4), reshape(13:24, 3, 4)))
+    c = array_from_host(ch)
+    @eval Base.strides(A::$(typeof(c'))) = reverse(strides(parent(A)))
+    try
+        for dims in (1, 2, (1, 2))
+            @test Array(AK.reduce(+, c'; alg=REDUCE_ALG, init=zero(ComplexF32), dims)) ==
+                Base.reduce(+, ch'; init=zero(ComplexF32), dims)
+            @test Array(AK.mapreduce(x -> 2x, +, c'; alg=REDUCE_ALG, init=zero(ComplexF32), dims)) ==
+                mapreduce(x -> 2x, +, ch'; init=zero(ComplexF32), dims)
+        end
+    finally
+        Base.delete_method(which(strides, Tuple{typeof(c')}))
+    end
+end
