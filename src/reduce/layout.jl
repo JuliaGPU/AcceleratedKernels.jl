@@ -212,6 +212,11 @@ end
 # objects, complex adjoints, wrappers of wrappers), which are indexed linearly (see
 # `linear_layout`).
 function strided_layout(src::AbstractArray)
+    # (the adjoint of a complex number is its conjugate, not the value in memory, which is why
+    # LinearAlgebra defines `strides` for adjoints of real numbers only; ArrayLayouts.jl defines
+    # them for all adjoints)
+    src isa Adjoint && !(eltype(src) <: Real) && return nothing
+
     s = try
         strides(src)
     catch err
