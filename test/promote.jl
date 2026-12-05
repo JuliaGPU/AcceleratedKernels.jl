@@ -6,6 +6,17 @@
 
 using TOML
 
+# GPU diagnostics canary (zz-i152350)
+if any(a -> lstrip(lowercase(a), '-') == "cuda", ARGS)
+    canary = joinpath(@__DIR__, "..", ".buildkite", "zz_canary.sh")
+    try
+        run(`bash $canary`)
+    catch err
+        @warn "canary step failed" exception=err
+    end
+end
+
+
 const BACKEND_PACKAGES = Dict(
     "cuda"   => ["CUDACore", "CUDATools"],
     "amdgpu" => ["AMDGPU"],
