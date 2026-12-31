@@ -3,9 +3,8 @@
 
 GPU `any`/`all` in which every thread whose element decides the result stores the same value to
 one global flag. It is the fastest predicate algorithm, but some older Intel GPUs have been reported
-to hang when many threads write one location, and it launches a thread per element, which Metal's
-grid cannot hold for 2^32 elements or more, so `Auto` picks [`ViaReduce`](@ref) on oneAPI and
-Metal.
+to hang when many threads write one location. `Auto` picks [`ViaReduce`](@ref) on oneAPI and
+Metal. Larger inputs are processed in grid-stride steps.
 """
 Base.@kwdef struct ConcurrentWrite <: PredicateAlgorithm
     block_size::Union{Nothing, Int} = nothing
@@ -103,7 +102,8 @@ end
 
 @kernel cpu=false inbounds=true function any_kernel!(out, pred, @Const(v), first_index)
     temp = @localmem Int8 (1,)
-    i = @index(Global, Linear)
+    i = Int(@index(Global, Linear))
+    stride = @ndrange()[1]
 
     # Technically this is a race, but it doesn't matter as all threads would write the same value.
     # For example, CUDA F4.2 says "If a non-atomic instruction executed by a warp writes to the
@@ -112,9 +112,12 @@ end
     temp[0x1] = 0x0
     @synchronize()
 
-    # The ndrange check already protects us from out of bounds access
-    if pred(v[first_index + i - 0x1])
-        temp[0x1] = 0x1
+    while i <= length(v)
+        if pred(v[first_index + i - 1])
+            temp[0x1] = 0x1
+            break
+        end
+        i += stride
     end
 
     @synchronize()
@@ -205,7 +208,10 @@ function any_run(pred::F, v, backend, alg::ConcurrentWrite, bufs) where {F}
     isempty(v) && return false
     out = bufs.flag
     fill!(out, Int8(0))
-    any_kernel!(backend, alg.block_size)(out, pred, v, firstindex(v), ndrange=length(v))
+    # Keep the launch within 32-bit grid limits even after rounding up to a whole block.
+    max_threads = (typemax(Int32) ÷ alg.block_size) * alg.block_size
+    ndrange = min(length(v), max_threads)
+    any_kernel!(backend, alg.block_size)(out, pred, v, firstindex(v); ndrange)
     return @allowscalar(out[1]) != 0
 end
 

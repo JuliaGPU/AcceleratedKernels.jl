@@ -9,6 +9,15 @@ else
 end
 HOST_KERNELS || pushfirst!(PRED_ALGS, AK.Auto())
 
+if TEST_KERNELS
+    @testset "ConcurrentWrite with a smaller grid than the input" begin
+        v = Base.IdentityUnitRange(-516:0)
+        out = array_from_host(Int8[0])
+        AK.any_kernel!(BACKEND, 64)(out, iszero, v, firstindex(v), ndrange=128)
+        @test only(Array(out)) == 1
+    end
+end
+
 @testset "any and all: $alg" for alg in PRED_ALGS
 
     Random.seed!(0)
