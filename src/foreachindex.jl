@@ -34,7 +34,8 @@ function foreachindex_on(f, indices, backend::Backend;
         end
     else
         blocks = cld(length(indices), block_size)
-        foreachindex_kernel!(backend, block_size)(f, indices, ndrange=(block_size * blocks,))
+        foreachindex_kernel!(backend)(f, indices; ndrange=block_size * blocks,
+                                     workgroupsize=block_size)
     end
     nothing
 end

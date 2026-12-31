@@ -37,13 +37,14 @@
         xh = Array(x)
         @test all(xh .== 1:length(xh))
 
-        x = array_from_host(zeros(Int, 10_000))
-        f2(x) = AK.foreachindex(x; block_size=64) do i
+        f2(x, block_size) = AK.foreachindex(x; block_size) do i
             x[i] = i
         end
-        f2(x)
-        xh = Array(x)
-        @test all(xh .== 1:length(xh))
+        for block_size in (64, 96)
+            x = array_from_host(zeros(Int, 10_000))
+            f2(x, block_size)
+            @test Array(x) == 1:length(x)
+        end
     end
 
     # A range does not determine the backend: pass the backend of the arrays the loop accesses
